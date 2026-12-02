@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import warnings
 from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
@@ -134,11 +135,12 @@ class MQTTSubscriber(SubscriberUsecase[zmqtt.Message]):
 
     @override
     async def _stop_receiving(self) -> None:
-        if self._subscription is not None:
+        sub = self._subscription
+        self._subscription = None
+        if sub is not None:
             self.last_unsubscribe_result = None
             with suppress(Exception):
-                self.last_unsubscribe_result = await self._subscription.stop()
-            self._subscription = None
+                self.last_unsubscribe_result = await sub.stop()
 
     async def _stop_on_disconnect(self) -> None:
         """Stop this subscriber as part of graceful broker shutdown.
@@ -161,8 +163,15 @@ class MQTTSubscriber(SubscriberUsecase[zmqtt.Message]):
         sub = self._subscription
         self._subscription = None
         if sub is not None:
-            with suppress(Exception):
+            try:
                 await sub.detach()
+            except Exception as exc:
+                self._outer_config.logger.log(
+                    "Failed to detach MQTT subscription during shutdown",
+                    log_level=logging.WARNING,
+                    extra=self.get_log_context(None),
+                    exc_info=exc,
+                )
         await self._stop()
 
     async def _create_subscription(self) -> None:

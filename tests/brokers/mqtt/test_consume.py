@@ -73,10 +73,9 @@ class _RecordingSubscription:
 
 
 def _make_fake_client(
-    subscriptions: list[_RecordingSubscription],
+    subscriptions: dict[str, _RecordingSubscription],
     disconnect_events: list[str] | None = None,
 ) -> MagicMock:
-    sub_iter = iter(subscriptions)
     client = MagicMock()
     client.connect = AsyncMock()
 
@@ -85,7 +84,11 @@ def _make_fake_client(
             disconnect_events.append("disconnect")
 
     client.disconnect = AsyncMock(side_effect=disconnect)
-    client.subscribe = MagicMock(side_effect=lambda *_a, **_kw: next(sub_iter))
+
+    def subscribe(topic: str, *_a: object, **_kw: object) -> _RecordingSubscription:
+        return subscriptions[topic]
+
+    client.subscribe = MagicMock(side_effect=subscribe)
     return client
 
 
@@ -108,7 +111,10 @@ async def test_broker_stop_detaches_by_default_and_unsubscribes_when_configured(
 
     rec_default = _RecordingSubscription()
     rec_unsub = _RecordingSubscription()
-    fake_client = _make_fake_client([rec_default, rec_unsub])
+    fake_client = _make_fake_client({
+        "sensors/default": rec_default,
+        "sensors/unsub": rec_unsub,
+    })
     monkeypatch.setattr(zmqtt, "MQTTClient", lambda **_kw: fake_client)
 
     await broker.start()
@@ -135,7 +141,7 @@ async def test_explicit_subscriber_stop_unsubscribes_and_survives_broker_stop(
         pass
 
     rec_sub = _RecordingSubscription()
-    fake_client = _make_fake_client([rec_sub])
+    fake_client = _make_fake_client({"sensors/temp": rec_sub})
     monkeypatch.setattr(zmqtt, "MQTTClient", lambda **_kw: fake_client)
 
     await broker.start()
@@ -165,8 +171,11 @@ async def test_dynamic_subscriber_stop_after_broker_restart_still_unsubscribes(
     rec_second = _RecordingSubscription()
     rec_dynamic = _RecordingSubscription()
     clients = iter([
-        _make_fake_client([rec_first]),
-        _make_fake_client([rec_second, rec_dynamic]),
+        _make_fake_client({"sensors/initial": rec_first}),
+        _make_fake_client({
+            "sensors/initial": rec_second,
+            "sensors/dynamic": rec_dynamic,
+        }),
     ])
     monkeypatch.setattr(zmqtt, "MQTTClient", lambda **_kw: next(clients))
 
@@ -224,7 +233,10 @@ async def test_broker_stop_detaches_before_draining_inflight_handler_and_disconn
         rec_sub._detached = True
 
     rec_sub.detach = recording_detach  # type: ignore[method-assign]
-    fake_client = _make_fake_client([rec_sub], disconnect_events=events)
+    fake_client = _make_fake_client(
+        {"sensors/inflight": rec_sub},
+        disconnect_events=events,
+    )
     monkeypatch.setattr(zmqtt, "MQTTClient", lambda **_kw: fake_client)
 
     await broker.start()

@@ -100,6 +100,12 @@ their broker-side topic filters across restarts. Pass
 `unsubscribe_on_disconnect=True` to `broker.subscriber(...)` when you want
 broker shutdown to send `UNSUBSCRIBE` instead.
 
+Note that detaching discards unread messages already buffered in the local
+subscription queue; with `AckPolicy.ACK_FIRST` (which enables `zmqtt`
+`auto_ack=True`), those buffered messages may already have been acknowledged
+before shutdown. Use the default `AckPolicy.ACK` (or `AckPolicy.MANUAL`) when
+redelivery of unprocessed messages across restarts matters.
+
 Stopping still returns `None` and releases the local subscription even if the
 server rejects UNSUBSCRIBE. zmqtt logs rejected filters; inspect `failures` when
 the application needs to act on them. `UnsubscribeResult` and
