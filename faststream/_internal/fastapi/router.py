@@ -2,7 +2,7 @@ import json
 import warnings
 from abc import abstractmethod
 from collections.abc import (
-    AsyncIterator,
+    AsyncGenerator,
     Awaitable,
     Callable,
     Iterable,
@@ -27,7 +27,8 @@ from fastapi.routing import APIRoute, APIRouter
 from fastapi.utils import generate_unique_id
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
-from starlette.routing import BaseRoute, _DefaultLifespan
+from starlette.routing import BaseRoute, _DefaultLifespan  # ruff: ignore[import-private-name]
+from typing_extensions import override
 
 from faststream._internal.application import StartAbleApplication
 from faststream._internal.broker import BrokerRouter
@@ -67,6 +68,8 @@ if TYPE_CHECKING:
 
 
 class _BackgroundMiddleware(BaseMiddleware):
+    __slots__ = ()
+
     async def __aexit__(
         self,
         exc_type: type[BaseException] | None = None,
@@ -87,8 +90,8 @@ class _BackgroundMiddleware(BaseMiddleware):
 class StreamRouter(APIRouter, StartAbleApplication, Generic[MsgType]):
     """A class to route streams."""
 
-    broker_class: type["BrokerUsecase[MsgType, Any]"]
-    broker: "BrokerUsecase[MsgType, Any]"
+    broker_class: type["BrokerUsecase[MsgType, Any, Any]"]
+    broker: "BrokerUsecase[MsgType, Any, Any]"
     docs_router: APIRouter | None
     _after_startup_hooks: list[Callable[[Any], Awaitable[Mapping[str, Any] | None]]]
     _on_shutdown_hooks: list[Callable[[Any], Awaitable[None]]]
@@ -187,6 +190,11 @@ class StreamRouter(APIRouter, StartAbleApplication, Generic[MsgType]):
 
         self._lifespan_started = False
 
+    @property
+    @override
+    def context(self) -> ContextRepo:
+        return self.broker.context
+
     def _subscriber_compatibility_wrapper(
         self,
         dependencies: Iterable["params.Depends"] = (),
@@ -273,7 +281,7 @@ class StreamRouter(APIRouter, StartAbleApplication, Generic[MsgType]):
         @asynccontextmanager
         async def start_broker_lifespan(
             app: "FastAPI",
-        ) -> AsyncIterator[Mapping[str, Any] | None]:
+        ) -> AsyncGenerator[Mapping[str, Any] | None, None]:
             """Starts the lifespan of a broker."""
             self.fastapi_config.set_application(app)
 
@@ -388,11 +396,13 @@ class StreamRouter(APIRouter, StartAbleApplication, Generic[MsgType]):
 
         def download_app_json_schema() -> Response:
             return Response(
-                content=json.dumps(
+                # `json_dumps` may be orjson, which takes no `indent`:
+                # the downloaded schema stays readable
+                content=json.dumps(  # ruff: ignore[banned-api]
                     self.schema.to_specification().to_jsonable(),
                     indent=2,
                 ),
-                headers={"Content-Type": "application/octet-stream"},
+                headers={"Content-Type": "application/json"},
             )
 
         def download_app_yaml_schema() -> Response:
@@ -425,7 +435,7 @@ class StreamRouter(APIRouter, StartAbleApplication, Generic[MsgType]):
                     schemas=schemas,
                     errors=errors,
                     expand_message_examples=expandMessageExamples,
-                    try_it_out_url=f"{schema_url}/try",
+                    try_it_out_path=f"{schema_url}/try",
                 ),
             )
 
@@ -475,7 +485,7 @@ class StreamRouter(APIRouter, StartAbleApplication, Generic[MsgType]):
 
     def include_router(  # type: ignore[override]
         self,
-        router: Union["StreamRouter[MsgType]", "BrokerRouter[MsgType]"],
+        router: Union["StreamRouter[MsgType]", "BrokerRouter[MsgType, Any]"],
         *,
         prefix: str = "",
         tags: list[str | Enum] | None = None,

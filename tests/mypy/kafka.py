@@ -1,5 +1,7 @@
 import asyncio
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
+from types import MappingProxyType
+from typing import Any
 
 import prometheus_client
 from typing_extensions import assert_type
@@ -9,10 +11,14 @@ from faststream.kafka import (
     ConsumerRecord,
     KafkaBroker,
     KafkaMessage,
+    KafkaPublishMessage,
+    KafkaPublisher,
     KafkaRoute,
     KafkaRouter,
     RecordMetadata,
+    TestKafkaBroker,
 )
+from faststream.kafka.call_wrapper import KafkaHandlerCallWrapper
 from faststream.kafka.fastapi import KafkaRouter as FastAPIRouter
 from faststream.kafka.opentelemetry import KafkaTelemetryMiddleware
 from faststream.kafka.prometheus import KafkaPrometheusMiddleware
@@ -20,9 +26,20 @@ from faststream.kafka.publisher import BatchPublisher, DefaultPublisher
 from faststream.kafka.subscriber.usecase import (
     BatchSubscriber,
     ConcurrentBetweenPartitionsSubscriber,
-    ConcurrentDefaultSubscriber,
     DefaultSubscriber,
 )
+
+
+async def check_multiple_test_brokers() -> None:
+    async with TestKafkaBroker(KafkaBroker()) as br1:
+        await br1.publish(None, "test")
+
+    async with TestKafkaBroker(
+        KafkaBroker(),
+        KafkaBroker(),
+    ) as (br1, br2):
+        await br1.publish(None, "test")
+        await br2.publish(None, "test")
 
 
 def sync_decoder(msg: KafkaMessage) -> DecodedMessage:
@@ -45,17 +62,17 @@ KafkaBroker(decoder=async_decoder)
 KafkaBroker(decoder=custom_decoder)
 
 
-def sync_parser(msg: ConsumerRecord) -> KafkaMessage:
+def sync_parser(msg: ConsumerRecord[Any, Any]) -> KafkaMessage:
     return ""  # type: ignore[return-value]
 
 
-async def async_parser(msg: ConsumerRecord) -> KafkaMessage:
+async def async_parser(msg: ConsumerRecord[Any, Any]) -> KafkaMessage:
     return ""  # type: ignore[return-value]
 
 
 async def custom_parser(
-    msg: ConsumerRecord,
-    original: Callable[[ConsumerRecord], Awaitable[KafkaMessage]],
+    msg: ConsumerRecord[Any, Any],
+    original: Callable[[ConsumerRecord[Any, Any]], Awaitable[KafkaMessage]],
 ) -> KafkaMessage:
     return await original(msg)
 
@@ -357,6 +374,19 @@ async def check_publisher_publish_batch_result_type() -> None:
     assert_type(publish_confirm_bool, RecordMetadata | asyncio.Future[RecordMetadata])
 
 
+async def check_publish_batch_per_message_attributes() -> None:
+    broker = KafkaBroker()
+
+    await broker.publish_batch(
+        KafkaPublishMessage("user:1", key=b"user1"),
+        "user:2",
+        topic="test",
+    )
+
+    publisher = broker.publisher("test", batch=True)
+    await publisher.publish(KafkaPublishMessage("user:1", key=b"user1"), "user:2")
+
+
 async def check_request_response_type() -> None:
     broker = KafkaBroker()
 
@@ -366,6 +396,45 @@ async def check_request_response_type() -> None:
     publisher = broker.publisher("test")
     publisher_response = await publisher.request(None, "test")
     assert_type(publisher_response, KafkaMessage)
+
+
+async def check_publish_headers() -> None:
+    broker = KafkaBroker()
+    text_headers: dict[str, str] = {"text": "value"}
+    binary_headers: dict[str, bytes] = {"binary": b"\xff\x00"}
+    headers: Mapping[str, str | bytes | None] = MappingProxyType({
+        "text": "value",
+        "binary": b"\xff\x00",
+        "null": None,
+    })
+
+    await broker.publish("body", "test", headers=text_headers)
+    await broker.publish("body", "test", headers=binary_headers)
+    await broker.publish("body", "test", headers=headers)
+    await broker.publish_batch("one", "two", topic="test", headers=headers)
+    await broker.request("body", "test", headers=headers)
+    KafkaPublishMessage("body", headers=binary_headers)
+
+
+async def check_publisher_headers(
+    broker: KafkaBroker | FastAPIRouter | KafkaRouter,
+) -> None:
+    headers: Mapping[str, str | bytes | None] = MappingProxyType({
+        "binary": b"\xff\x00",
+        "null": None,
+    })
+    publisher = broker.publisher("test", headers=headers)
+    await publisher.publish("body", headers=headers)
+    await publisher.request("body", headers=headers)
+    await broker.publisher("test", batch=True, headers=headers).publish(
+        "one", "two", headers=headers
+    )
+    KafkaPublisher("test", headers=headers)
+
+
+def check_raw_header_types(message: KafkaMessage) -> None:
+    assert_type(message.raw_headers, dict[str, bytes | None])
+    assert_type(message.batch_raw_headers, list[dict[str, bytes | None]])
 
 
 async def check_subscriber_message_type(
@@ -390,7 +459,7 @@ def check_subscriber_instance_type(
     assert_type(sub2, BatchSubscriber)
 
     sub3 = broker.subscriber("test", max_workers=2)
-    assert_type(sub3, ConcurrentDefaultSubscriber)
+    assert_type(sub3, DefaultSubscriber)
 
     sub4 = broker.subscriber("test", group_id="test", max_workers=2)
     assert_type(sub4, ConcurrentBetweenPartitionsSubscriber)
@@ -406,6 +475,31 @@ def check_publisher_instance_type(
     assert_type(pub2, BatchPublisher)
 
 
+async def check_call_assertions_take_the_kafka_fields(
+    broker: KafkaBroker | FastAPIRouter | KafkaRouter,
+) -> None:
+    # A sync handler: mypy and pyright spell an `async def`'s return type differently
+    @broker.subscriber("test")
+    def handle() -> None: ...
+
+    assert_type(handle, KafkaHandlerCallWrapper[[], None])
+    await handle.assert_called_once_with(None, key=b"k", partition=0)
+    await handle.assert_called_with(key=b"k")
+    await handle.assert_any_call(partition=0)
+
+    # The publisher's own type is pinned in `check_publisher_instance_type`; here its
+    # methods take the two fields, which only the Kafka mixin gives them
+    publisher = broker.publisher("test")
+
+    @publisher
+    def published() -> None: ...
+
+    assert_type(published, KafkaHandlerCallWrapper[[], None])
+    await publisher.assert_called_once_with(None, key=b"k", partition=0)
+    await publisher.assert_called_with(key=b"k")
+    await publisher.assert_any_call(partition=0)
+
+
 def fake_bool() -> bool:
     return True
 
@@ -417,3 +511,5 @@ KafkaBroker().include_routers(KafkaRouter())
 KafkaRouter(routers=[KafkaRouter()])
 KafkaRouter().include_router(KafkaRouter())
 KafkaRouter().include_routers(KafkaRouter())
+
+FastAPIRouter().include_router(KafkaRouter())

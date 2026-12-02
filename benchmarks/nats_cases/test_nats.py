@@ -1,7 +1,7 @@
 import asyncio
 import json
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -24,7 +24,7 @@ class TestNatsTestCase:
         self.EVENTS_PROCESSED = 0
 
     @asynccontextmanager
-    async def start(self) -> AsyncIterator[float]:
+    async def start(self) -> AsyncGenerator[float, None]:
         nc = await nats.connect(servers=["nats://localhost:4222"])
 
         async def message_handler(msg: Any) -> None:
@@ -46,9 +46,10 @@ class TestNatsTestCase:
                 "children": [{"name": "Mike", "age": 8, "fullname": "LongString" * 8}],
             }).encode("utf-8"),
         )
-        yield start_time
-
-        await nc.close()
+        try:
+            yield start_time
+        finally:
+            await nc.close()
 
     async def test_consume_message(self) -> None:
         async with self.start():

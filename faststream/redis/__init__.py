@@ -1,16 +1,20 @@
-from typing import TYPE_CHECKING
+from importlib.util import find_spec
+from typing import TYPE_CHECKING, TypeAlias
 
+from faststream._internal.parser import ParserProto
 from faststream._internal.testing.app import TestApp
 
 if TYPE_CHECKING:
-    from faststream._internal.parser import ParserProto
+    from collections.abc import Mapping
+    from typing import Any
 
-    RedisParserType = ParserProto["Mapping[str, Any]"]  # type: ignore[name-defined]
+RedisParserType: TypeAlias = ParserProto["Mapping[str, Any]"]
 
 try:
     from .annotations import (
         Pipeline,
         Redis,
+        RedisBatchStreamMessage,
         RedisChannelMessage,
         RedisListMessage,
         RedisMessage,
@@ -22,15 +26,17 @@ try:
         RedisPublisher,
         RedisRoute,
         RedisRouter,
+        RedisSentinelBroker,
     )
-    from .exceptions import StreamGroupNotFoundError
+    from .exceptions import StreamClaimUnsupportedError, StreamGroupNotFoundError
     from .parser import BinaryMessageFormatV1
     from .response import RedisPublishCommand, RedisResponse
     from .schemas import ListSub, PubSub, StreamSub
     from .testing import TestRedisBroker
 
 except ImportError as e:
-    if "'redis'" not in e.msg:
+    # the package is installed: the failure is its own, not a missing extra
+    if find_spec("redis") is not None:
         raise
 
     from faststream.exceptions import INSTALL_FASTSTREAM_REDIS
@@ -43,6 +49,7 @@ __all__ = (
     "Pipeline",
     "PubSub",
     "Redis",
+    "RedisBatchStreamMessage",
     "RedisBroker",
     "RedisChannelMessage",
     "RedisClusterBroker",
@@ -54,7 +61,9 @@ __all__ = (
     "RedisResponse",
     "RedisRoute",
     "RedisRouter",
+    "RedisSentinelBroker",
     "RedisStreamMessage",
+    "StreamClaimUnsupportedError",
     "StreamGroupNotFoundError",
     "StreamSub",
     "TestApp",

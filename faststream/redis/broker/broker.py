@@ -2,6 +2,7 @@ import logging
 from typing import (
     TYPE_CHECKING,
     Any,
+    ClassVar,
     Optional,
     cast,
 )
@@ -21,9 +22,13 @@ from faststream._internal.constants import EMPTY
 from faststream._internal.context.repository import ContextRepo
 from faststream._internal.di import FastDependsConfig
 from faststream.message import gen_cor_id
-from faststream.redis.configs import RedisBrokerConfig, RedisConnectionState
+from faststream.redis.configs import (
+    ConnectionState,
+    RedisBrokerConfig,
+    RedisConnectionState,
+)
 from faststream.redis.message import UnifyRedisDict
-from faststream.redis.parser import BinaryMessageFormatV1
+from faststream.redis.parser import BinaryMessageFormatV1, MessageFormat
 from faststream.redis.publisher.producer import RedisFastProducer
 from faststream.redis.response import RedisPublishCommand
 from faststream.redis.schemas.types import NON_CONNECTION_PARAMS
@@ -47,9 +52,13 @@ if TYPE_CHECKING:
 
 class RedisBroker(
     RedisRegistrator,
-    BrokerUsecase[UnifyRedisDict, "Redis[bytes]"],
+    BrokerUsecase[UnifyRedisDict, "Redis[bytes]", RedisBrokerConfig],
 ):
     """Redis broker."""
+
+    # Extra params (beyond NON_CONNECTION_PARAMS) that must not leak into the
+    # connection options. Subclasses extend it (e.g. Sentinel adds SENTINEL_PARAMS).
+    _EXTRA_NON_CONNECTION_PARAMS: ClassVar[frozenset[str]] = frozenset()
 
     def __init__(
         self,
@@ -57,45 +66,57 @@ class RedisBroker(
         **kwargs: Unpack["RedisBrokerParams"],
     ) -> None:
         """Initialized the RedisBroker."""
+        self._init_broker(url, dict(kwargs))
+
+    def _init_broker(self, url: str, kwargs: dict[str, Any]) -> None:
+        """Shared setup for RedisBroker and its Cluster/Sentinel subclasses.
+
+        The parts that differ between brokers — connection state, producer and
+        constructor validation — are delegated to the ``_make_connection_state``,
+        ``_make_producer`` and ``_validate_init_params`` hooks, so the subclasses
+        only override those hooks instead of copying this method.
+        """
+        self._validate_init_params(kwargs)
+
         host = kwargs.pop("host", EMPTY)
         port = kwargs.pop("port", EMPTY)
         security = kwargs.pop("security", None)
         specification_url = kwargs.pop("specification_url", None)
+        retry_on_error = kwargs.pop("retry_on_error", None)
         protocol = kwargs.pop("protocol", None)
-        message_format = kwargs.pop("message_format", BinaryMessageFormatV1)
-
+        message_format: type[MessageFormat] = kwargs.pop(
+            "message_format", BinaryMessageFormatV1
+        )
         self.message_format = message_format
 
         if specification_url is None:
-            specification_url = url
+            netloc = urlparse(url).netloc
+            specification_url = url.replace(netloc, netloc.rpartition("@")[-1], 1)
         if protocol is None:
             protocol = urlparse(specification_url).scheme
+        if retry_on_error is None:
+            retry_on_error = []
 
-        connection_kwargs = {
-            k: v for k, v in kwargs.items() if k not in NON_CONNECTION_PARAMS
-        }
+        excluded_params = NON_CONNECTION_PARAMS | self._EXTRA_NON_CONNECTION_PARAMS
+        connection_kwargs = {k: v for k, v in kwargs.items() if k not in excluded_params}
         connection_options = self._resolve_url_options(
             url,
             security=security,
             host=host,
             port=port,
+            retry_on_error=retry_on_error,
             **connection_kwargs,
         )
 
-        connection_state = RedisConnectionState(connection_options)
+        connection_state = self._make_connection_state(connection_options, kwargs)
+        producer = self._make_producer(connection_state, kwargs)
 
         super().__init__(
             **connection_options,
             routers=kwargs.get("routers", ()),
             config=RedisBrokerConfig(
                 connection=connection_state,
-                producer=RedisFastProducer(
-                    connection=connection_state,
-                    parser=kwargs.get("parser"),
-                    decoder=kwargs.get("decoder"),
-                    message_format=self.message_format,
-                    serializer=kwargs.get("serializer"),
-                ),
+                producer=producer,
                 message_format=self.message_format,
                 broker_middlewares=kwargs.get("middlewares", ()),
                 broker_parser=kwargs.get("parser"),
@@ -114,7 +135,10 @@ class RedisBroker(
                 broker_dependencies=kwargs.get("dependencies", ()),
                 graceful_timeout=kwargs.get("graceful_timeout", 15.0),
                 ack_policy=kwargs.get("ack_policy", EMPTY),
+                id_generator=kwargs.get("id_generator", gen_cor_id),
                 extra_context={"broker": self},
+                underlying_driver_annotations=kwargs.get("underlying_driver_annotations")
+                or {},
             ),
             specification=BrokerSpec(
                 description=kwargs.get("description"),
@@ -124,6 +148,31 @@ class RedisBroker(
                 security=security,
                 tags=kwargs.get("tags", ()),
             ),
+        )
+
+    def _validate_init_params(self, kwargs: dict[str, Any]) -> None:
+        """Validate constructor params. Hook for subclasses; no-op by default."""
+
+    def _make_connection_state(  # ruff: ignore[no-self-use]
+        self,
+        connection_options: dict[str, Any],
+        kwargs: dict[str, Any],
+    ) -> "ConnectionState[Any]":
+        """Build the connection state. Overridden by Cluster/Sentinel brokers."""
+        return RedisConnectionState(connection_options)
+
+    def _make_producer(
+        self,
+        connection_state: "ConnectionState[Any]",
+        kwargs: dict[str, Any],
+    ) -> "RedisFastProducer":
+        """Build the producer."""
+        return RedisFastProducer(
+            connection=connection_state,
+            parser=kwargs.get("parser"),
+            decoder=kwargs.get("decoder"),
+            message_format=self.message_format,
+            serializer=kwargs.get("serializer"),
         )
 
     @override
@@ -142,7 +191,7 @@ class RedisBroker(
         self._connection = None
 
     async def start(self) -> None:
-        await self.connect()
+        _ = await self.connect()
         await super().start()
 
     @overload
@@ -219,7 +268,7 @@ class RedisBroker(
         """
         cmd = RedisPublishCommand(
             message,
-            correlation_id=correlation_id or gen_cor_id(),
+            correlation_id=correlation_id or self.config.id_generator(),
             channel=channel,
             list=list,
             stream=stream,
@@ -252,7 +301,7 @@ class RedisBroker(
     ) -> "RedisChannelMessage":
         cmd = RedisPublishCommand(
             message,
-            correlation_id=correlation_id or gen_cor_id(),
+            correlation_id=correlation_id or self.config.id_generator(),
             channel=channel,
             list=list,
             stream=stream,
@@ -296,7 +345,7 @@ class RedisBroker(
             list=list,
             reply_to=reply_to,
             headers=headers,
-            correlation_id=correlation_id or gen_cor_id(),
+            correlation_id=correlation_id or self.config.id_generator(),
             pipeline=pipeline,
             _publish_type=PublishType.PUBLISH,
             message_format=self.message_format,

@@ -8,6 +8,7 @@ from zmqtt import PublishProperties
 from faststream._internal.endpoint.utils import ParserComposition
 from faststream._internal.parser import DefaultCodec
 from faststream._internal.producer import ProducerProto
+from faststream._internal.types import IdGenerator
 from faststream.exceptions import FeatureNotSupportedException, IncorrectState
 from faststream.message import gen_cor_id
 from faststream.mqtt.parser import MQTTParserV5, MQTTParserV311
@@ -21,6 +22,15 @@ if TYPE_CHECKING:
 
 
 class ZmqttBaseProducer(ProducerProto[MQTTPublishCommand]):
+    __slots__ = (
+        "_client",
+        "_decoder",
+        "_parser",
+        "codec",
+        "id_generator",
+        "serializer",
+    )
+
     _parser: "AsyncCallable"
     _decoder: "AsyncCallable"
 
@@ -29,10 +39,12 @@ class ZmqttBaseProducer(ProducerProto[MQTTPublishCommand]):
         default_parser: Any,
         parser: Optional["CustomCallable"],
         decoder: Optional["CustomCallable"],
+        id_generator: IdGenerator = gen_cor_id,
     ) -> None:
         self.serializer: SerializerProto | None = None
         self._client: zmqtt.MQTTClient | None = None
         self.codec: CodecProto = DefaultCodec()
+        self.id_generator = id_generator
 
         self._parser = ParserComposition(parser, default_parser.parse_message)
         self._decoder = ParserComposition(decoder, default_parser.decode_message)
@@ -80,12 +92,15 @@ class ZmqttProducerV311(ZmqttBaseProducer):
     an explicit reply_to topic provided by the caller.
     """
 
+    __slots__ = ()
+
     def __init__(
         self,
         parser: Optional["CustomCallable"],
         decoder: Optional["CustomCallable"],
+        id_generator: IdGenerator = gen_cor_id,
     ) -> None:
-        super().__init__(MQTTParserV311(), parser, decoder)
+        super().__init__(MQTTParserV311(), parser, decoder, id_generator)
 
     @override
     async def publish(self, cmd: "MQTTPublishCommand") -> None:
@@ -135,12 +150,15 @@ class ZmqttProducerV311(ZmqttBaseProducer):
 class ZmqttProducerV5(ZmqttBaseProducer):
     """Producer for MQTT 5.0 — publishes with PublishProperties."""
 
+    __slots__ = ()
+
     def __init__(
         self,
         parser: Optional["CustomCallable"],
         decoder: Optional["CustomCallable"],
+        id_generator: IdGenerator = gen_cor_id,
     ) -> None:
-        super().__init__(MQTTParserV5(), parser, decoder)
+        super().__init__(MQTTParserV5(), parser, decoder, id_generator)
 
     @override
     async def publish(self, cmd: "MQTTPublishCommand") -> None:
@@ -175,7 +193,7 @@ class ZmqttProducerV5(ZmqttBaseProducer):
         verify it on the response StreamMessage.
         """
         payload, content_type = await self.codec.encode(cmd.body, self.serializer)
-        correlation_id = cmd.correlation_id or gen_cor_id()
+        correlation_id = cmd.correlation_id or self.id_generator()
 
         user_props: list[tuple[str, str]] = [
             (k, str(v)) for k, v in (cmd.headers or {}).items()
@@ -200,6 +218,8 @@ class ZmqttProducerV5(ZmqttBaseProducer):
 
 
 class ZmqttFakeProducer(ZmqttBaseProducer):
+    __slots__ = ()
+
     def __init__(self) -> None: ...
     def __bool__(self) -> bool:
         return False

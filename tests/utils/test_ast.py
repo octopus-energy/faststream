@@ -30,6 +30,16 @@ class B(Context):
         pass
 
 
+class SubA(A):
+    """Mirrors a concrete ``TestBroker`` subclass that delegates to ``super``.
+
+    The extra ``__init__`` frame must not break context-name detection.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+
+
 def test_base() -> None:
     with A() as a, B():
         assert a.contains
@@ -53,14 +63,14 @@ async def test_nested_async() -> None:
 
 
 @pytest.mark.asyncio()
-async def test_async_A() -> None:  # noqa: N802
+async def test_async_A() -> None:  # ruff: ignore[invalid-function-name]
     async with A() as a:
         with B():
             assert a.contains
 
 
 @pytest.mark.asyncio()
-async def test_async_B() -> None:  # noqa: N802
+async def test_async_B() -> None:  # ruff: ignore[invalid-function-name]
     with A() as a:
         async with B():
             assert a.contains
@@ -76,10 +86,26 @@ def test_nested_invalid() -> None:
         assert not a.contains
 
 
+def test_subclass_init_chain() -> None:
+    with SubA() as a, B():
+        assert a.contains
+
+
+@pytest.mark.asyncio()
+async def test_subclass_init_chain_async() -> None:
+    async with SubA() as a, B():
+        assert a.contains
+
+
+def test_subclass_init_chain_invalid() -> None:
+    with B(), SubA() as a:
+        assert not a.contains
+
+
 def test_not_broken() -> None:
     with A() as a, B():
         assert a.contains
 
         # test ast processes another context correctly
-        with pytest.raises(ValueError):  # noqa: PT011
+        with pytest.raises(ValueError):  # ruff: ignore[pytest-raises-too-broad]
             raise ValueError

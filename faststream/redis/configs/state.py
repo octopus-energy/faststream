@@ -1,29 +1,35 @@
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from typing import Any, Generic, TypeVar
 
 from redis.asyncio.client import Redis
 from redis.asyncio.cluster import RedisCluster
 from redis.asyncio.connection import ConnectionPool
+from redis.asyncio.sentinel import Sentinel
 
 from faststream.__about__ import __version__
 from faststream.exceptions import IncorrectState
+from faststream.redis._compat import REDIS_V720
+
+if REDIS_V720:
+    from redis.driver_info import DriverInfo
+
 
 ClientT = TypeVar("ClientT")
 
 
-def _client_setinfo_kwargs() -> dict[str, Any]:
-    """Return ``CLIENT SETINFO`` kwargs compatible with the installed redis-py.
-
-    redis-py >= 7.4 exposes the ``driver_info`` parameter (and deprecates
-    ``lib_name`` / ``lib_version``); older releases only accept the legacy
-    pair. Importing ``redis.driver_info`` lazily keeps the ``redis>=5.0.0``
-    floor working.
-    """
-    try:
-        from redis.driver_info import DriverInfo
-    except ImportError:  # redis-py < 7.4
-        return {"lib_name": "faststream", "lib_version": __version__}
-    return {"driver_info": DriverInfo().add_upstream_driver("faststream", __version__)}
+def _get_driver_info() -> dict[str, Any]:
+    if REDIS_V720:
+        return {
+            "driver_info": DriverInfo(
+                name="faststream",
+                lib_version=__version__,
+            )
+        }
+    return {
+        "lib_name": "faststream",
+        "lib_version": __version__,
+    }
 
 
 def _ensure_cluster_pubsub_supported() -> None:
@@ -42,6 +48,12 @@ def _ensure_cluster_pubsub_supported() -> None:
 
 class ConnectionState(ABC, Generic[ClientT]):
     """Base connection state."""
+
+    __slots__ = (
+        "_client",
+        "_connected",
+        "_options",
+    )
 
     def __init__(self, options: dict[str, Any] | None = None) -> None:
         self._options = options or {}
@@ -72,12 +84,64 @@ class ConnectionState(ABC, Generic[ClientT]):
 
 
 class RedisConnectionState(ConnectionState["Redis[bytes]"]):
+    __slots__ = ()
+
     async def connect(self) -> "Redis[bytes]":
-        pool = ConnectionPool(
-            **self._options,
-            **_client_setinfo_kwargs(),
-        )
+        connection_kwargs = self._options | _get_driver_info()
+        pool_class = connection_kwargs.pop("connection_pool_class", ConnectionPool)
+
+        pool = pool_class(**connection_kwargs)
         client: Redis[bytes] = Redis.from_pool(pool)  # type: ignore[attr-defined]
+
+        self._client = client
+        self._connected = True
+
+        return client
+
+
+class RedisSentinelConnectionState(RedisConnectionState):
+    """Builds the client via ``Sentinel.master_for`` for HA / failover.
+
+    The underlying ``SentinelConnectionPool`` re-discovers the current master
+    on every reconnect, so publishers and stream consumers fail over for free
+    (both go through ``connection.client``).
+    """
+
+    __slots__ = (
+        "_master_name",
+        "_sentinel_kwargs",
+        "_sentinels",
+    )
+
+    def __init__(
+        self,
+        options: dict[str, Any] | None = None,
+        *,
+        sentinels: Sequence[tuple[str, int]],
+        master_name: str,
+        sentinel_kwargs: Mapping[str, Any] | None = None,
+    ) -> None:
+        super().__init__(options)
+        self._sentinels = list(sentinels)
+        self._master_name = master_name
+        self._sentinel_kwargs = sentinel_kwargs
+
+    async def connect(self) -> "Redis[bytes]":
+        # ``host``/``port`` describe a single node and are meaningless for
+        # Sentinel — the master address is discovered from the sentinels.
+        connection_kwargs = {
+            k: v for k, v in self._options.items() if k not in {"host", "port"}
+        }
+        connection_kwargs |= _get_driver_info()
+
+        manager = Sentinel(
+            self._sentinels,
+            sentinel_kwargs=dict(self._sentinel_kwargs)
+            if self._sentinel_kwargs is not None
+            else None,
+            **connection_kwargs,
+        )
+        client: Redis[bytes] = manager.master_for(self._master_name)
 
         self._client = client
         self._connected = True
@@ -94,17 +158,19 @@ class RedisClusterConnectionState(ConnectionState["RedisCluster[bytes]"]):
     default) still yields RESP2-compatible response shapes.
     """
 
+    __slots__ = ()
+
     async def connect(self) -> "RedisCluster[bytes]":
         if self._connected:
             return self._client  # type: ignore[return-value]
 
         _ensure_cluster_pubsub_supported()
 
-        opts = {k: v for k, v in self._options.items() if v is not None}
-        opts.setdefault("legacy_responses", True)
-        opts.update(_client_setinfo_kwargs())
+        connection_kwargs = {k: v for k, v in self._options.items() if v is not None}
+        connection_kwargs.setdefault("legacy_responses", True)
+        connection_kwargs |= _get_driver_info()
 
-        client: RedisCluster[bytes] = RedisCluster(**opts)
+        client: RedisCluster[bytes] = RedisCluster(**connection_kwargs)
         self._client = client
         self._connected = True
         return client
