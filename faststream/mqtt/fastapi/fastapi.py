@@ -176,6 +176,7 @@ class MQTTRouter(StreamRouter[zmqtt.Message]):
         *,
         qos: zmqtt.QoS = zmqtt.QoS.AT_MOST_ONCE,
         shared: str | None = None,
+        unsubscribe_on_disconnect: bool = False,
         # broker arguments
         ack_policy: AckPolicy = EMPTY,
         no_reply: bool = False,
@@ -204,6 +205,7 @@ class MQTTRouter(StreamRouter[zmqtt.Message]):
                 topic,
                 qos=qos,
                 shared=shared,
+                unsubscribe_on_disconnect=unsubscribe_on_disconnect,
                 ack_policy=ack_policy,
                 no_reply=no_reply,
                 dependencies=dependencies,

@@ -47,6 +47,9 @@ class _BlockingSubscription:
     async def stop(self, blocking: bool = True) -> None:
         pass
 
+    async def detach(self) -> None:
+        pass
+
     def __aiter__(self) -> "_BlockingSubscription":
         return self
 

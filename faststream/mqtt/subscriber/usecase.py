@@ -1,3 +1,4 @@
+import asyncio
 import warnings
 from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
@@ -32,6 +33,7 @@ class MQTTSubscriber(SubscriberUsecase[zmqtt.Message]):
         "_qos",
         "_shared",
         "_subscription",
+        "_unsubscribe_on_disconnect",
         "last_unsubscribe_result",
     )
 
@@ -52,6 +54,7 @@ class MQTTSubscriber(SubscriberUsecase[zmqtt.Message]):
         super().__init__(config, specification, calls)
         self._shared = config.shared
         self._qos = config.qos
+        self._unsubscribe_on_disconnect = config.unsubscribe_on_disconnect
         self._subscription: zmqtt.Subscription | None = None
         self.last_unsubscribe_result: zmqtt.UnsubscribeResult | None = None
 
@@ -137,6 +140,31 @@ class MQTTSubscriber(SubscriberUsecase[zmqtt.Message]):
                 self.last_unsubscribe_result = await self._subscription.stop()
             self._subscription = None
 
+    async def _stop_on_disconnect(self) -> None:
+        """Stop this subscriber as part of graceful broker shutdown.
+
+        Detaches the underlying zmqtt subscription without sending UNSUBSCRIBE
+        by default so persistent sessions keep their broker-side topic filters
+        and receive queued QoS 1/2 messages on reconnect. When
+        ``unsubscribe_on_disconnect`` is enabled, falls back to ``stop()`` which
+        sends UNSUBSCRIBE.
+        """
+        if self._unsubscribe_on_disconnect:
+            await self.stop()
+            return
+
+        if self._stop_task is None or self._stop_task.done():
+            self._stop_task = asyncio.create_task(self._detach_and_stop())
+        await asyncio.shield(self._stop_task)
+
+    async def _detach_and_stop(self) -> None:
+        sub = self._subscription
+        self._subscription = None
+        if sub is not None:
+            with suppress(Exception):
+                await sub.detach()
+        await self._stop()
+
     async def _create_subscription(self) -> None:
         auto_ack = self.ack_policy is AckPolicy.ACK_FIRST
         self._subscription = self._outer_config.client.subscribe(
@@ -202,6 +230,13 @@ class MQTTSubscriber(SubscriberUsecase[zmqtt.Message]):
             )
 
     async def _consume_loop(self) -> None:
-        assert self._subscription is not None
-        async for msg in self._subscription:
-            await self.consume_dispatcher.dispatch(msg)
+        subscription = self._subscription
+        assert subscription is not None
+        try:
+            async for msg in subscription:
+                await self.consume_dispatcher.dispatch(msg)
+        except zmqtt.MQTTDisconnectedError:
+            # Expected when the subscription was detached/stopped during shutdown;
+            # re-raise terminal connection-recovery failures so the supervisor logs them.
+            if self._subscription is not None:
+                raise

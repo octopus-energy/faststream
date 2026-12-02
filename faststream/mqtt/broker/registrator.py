@@ -34,6 +34,7 @@ class MQTTRegistrator(Registrator["zmqtt.Message", MQTTBrokerConfig]):
         *,
         qos: QoS = QoS.AT_MOST_ONCE,
         shared: str | None = None,
+        unsubscribe_on_disconnect: bool = False,
         # broker arguments
         ack_policy: AckPolicy = EMPTY,
         no_reply: bool = False,
@@ -56,6 +57,9 @@ class MQTTRegistrator(Registrator["zmqtt.Message", MQTTBrokerConfig]):
             qos: QoS level for the subscription (0, 1, or 2).
             shared: Optional shared subscription group name. When set,
                 subscribes as ``$share/<group>/<topic>``.
+            unsubscribe_on_disconnect: Whether to send ``UNSUBSCRIBE`` when the
+                broker stops. Defaults to ``False`` so persistent sessions retain
+                their broker-side subscriptions across disconnects.
             ack_policy: Acknowledgement policy for message processing.
             no_reply: Whether to disable FastStream RPC / reply-to responses.
             dependencies: Dependencies list to apply to the subscriber.
@@ -72,6 +76,7 @@ class MQTTRegistrator(Registrator["zmqtt.Message", MQTTBrokerConfig]):
             topic=topic,
             qos=qos,
             shared=shared,
+            unsubscribe_on_disconnect=unsubscribe_on_disconnect,
             ack_policy=ack_policy,
             no_reply=no_reply,
             config=cast("MQTTBrokerConfig", self.config),

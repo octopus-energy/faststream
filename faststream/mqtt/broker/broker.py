@@ -4,13 +4,16 @@ from typing import (
     TYPE_CHECKING,
     Any,
     Optional,
+    cast,
 )
 from urllib.parse import urlsplit
 
+import anyio
 import zmqtt
 from fast_depends import Provider, dependency_provider
 from typing_extensions import assert_never, override
 
+from faststream._internal._compat import ExceptionGroup
 from faststream._internal.broker import BrokerUsecase
 from faststream._internal.constants import EMPTY
 from faststream._internal.context.repository import ContextRepo
@@ -248,13 +251,32 @@ class MQTTBroker(
         exc_val: BaseException | None = None,
         exc_tb: Optional["TracebackType"] = None,
     ) -> None:
-        await super().stop(exc_type, exc_val, exc_tb)
+        errors: list[Exception] = []
+
+        async def stop_subscriber(sub: MQTTSubscriber) -> None:
+            try:
+                await sub._stop_on_disconnect()
+            except Exception as e:
+                errors.append(e)
+
+        async with anyio.create_task_group() as tg:
+            for sub in self.subscribers:
+                _ = tg.start_soon(stop_subscriber, cast("MQTTSubscriber", sub))
+
+        self.running = False
 
         if self._connection is not None:
-            await self._connection.disconnect()
-            self._connection = None
+            try:
+                await self._connection.disconnect()
+            finally:
+                self._connection = None
+                self.config.disconnect()
+        else:
+            self.config.disconnect()
 
-        self.config.disconnect()
+        if errors:
+            msg = "Failed to stop subscribers"
+            raise ExceptionGroup(msg, errors)
 
     @override
     async def ping(self, timeout: float | None = None) -> bool:

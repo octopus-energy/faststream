@@ -26,6 +26,7 @@ class MQTTSubscriberConfig(SubscriberUsecaseConfig):
     address: Address
     qos: QoS = QoS.AT_MOST_ONCE
     shared: str | None = None
+    unsubscribe_on_disconnect: bool = False
 
     @property
     def ack_policy(self) -> AckPolicy:

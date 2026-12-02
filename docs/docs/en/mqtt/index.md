@@ -86,12 +86,19 @@ from `faststream.mqtt`. For a FastAPI router, use `router.broker.connection_info
 
 ### Unsubscribe results
 
-After `await subscriber.stop()` or `await broker.stop()`, inspect
+After `await subscriber.stop()` (or `await broker.stop()` on a subscriber
+configured with `unsubscribe_on_disconnect=True`), inspect
 `subscriber.last_unsubscribe_result`. It is the most recent `UnsubscribeResult`,
 or `None` if no UNSUBACK was received. It exposes `topic_filters`, `reason_codes`,
 `failures`, `reason_string`, and `user_properties`. MQTT 3.1.1 results have empty
 reason codes and no properties. Calling `stop()` again without an active
 subscription preserves the previous result.
+
+By default (`unsubscribe_on_disconnect=False`), `await broker.stop()` detaches
+local subscriptions without sending `UNSUBSCRIBE` so persistent sessions retain
+their broker-side topic filters across restarts. Pass
+`unsubscribe_on_disconnect=True` to `broker.subscriber(...)` when you want
+broker shutdown to send `UNSUBSCRIBE` instead.
 
 Stopping still returns `None` and releases the local subscription even if the
 server rejects UNSUBSCRIBE. zmqtt logs rejected filters; inspect `failures` when

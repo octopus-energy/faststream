@@ -1064,7 +1064,7 @@ requires-dist = [
     { name = "typer", marker = "extra == 'cli'", specifier = ">=0.9,!=0.12,<=0.27.1" },
     { name = "typing-extensions", specifier = ">=4.12.0" },
     { name = "watchfiles", marker = "extra == 'cli'", specifier = ">=0.15.0,<1.4.0" },
-    { name = "zmqtt", marker = "extra == 'mqtt'", specifier = ">=0.2.4,<0.3.0" },
+    { name = "zmqtt", marker = "extra == 'mqtt'", specifier = ">=0.2.5,<0.3.0" },
 ]
 provides-extras = ["rabbit", "kafka", "confluent", "nats", "redis", "mqtt", "cli", "otel", "prometheus"]
 
@@ -4057,12 +4057,12 @@ wheels = [
 
 [[package]]
 name = "zmqtt"
-version = "0.2.4"
+version = "0.2.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "typing-extensions", version = "4.16.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.11'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9f/5a/cfc47bde0f5bbc19df8ed7a8f184ae86fb668501f13b973901e779d1502b/zmqtt-0.2.4.tar.gz", hash = "sha256:a8320402ce436994bdbcc80f77029da6f7d4156edc695d1f052525b3745cc324", size = 49227, upload-time = "2026-09-28T13:42:11.274Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/48/74/b7c8008f352423d0f48487e4523b269599d1dfcf46fb911af15fb44b692e/zmqtt-0.2.6.tar.gz", hash = "sha256:57bb1c51438b46a503db3416b370ccdced1ed3066a39bf514433190a960629c5", size = 53856, upload-time = "2026-11-12T14:50:41.411Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/be/bb/1aef30d8f73a83d06f8f6e7daae226e8d6d4a7d113959e9d94cfa7d9a3d5/zmqtt-0.2.4-py3-none-any.whl", hash = "sha256:c07ae8fc0c30135aa15f612654823b7508b1171a8770d8ff16870449e343e220", size = 61220, upload-time = "2026-09-28T13:42:09.85Z" },
+    { url = "https://files.pythonhosted.org/packages/54/e9/06c68981ba407db7bd3fe885fb0d2625e925312096f14745e48e21bb41e2/zmqtt-0.2.6-py3-none-any.whl", hash = "sha256:c3fa0f3b96864869aef1cd39a678d88e92dc43a47f566e617704f57bbc869878", size = 63541, upload-time = "2026-11-12T14:50:40.061Z" },
 ]

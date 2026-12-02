@@ -19,6 +19,7 @@ def create_subscriber(
     topic: str,
     qos: QoS,
     shared: str | None,
+    unsubscribe_on_disconnect: bool = False,
     # Subscriber args
     ack_policy: "AckPolicy",
     no_reply: bool,
@@ -35,6 +36,7 @@ def create_subscriber(
         address=address,
         qos=qos,
         shared=shared,
+        unsubscribe_on_disconnect=unsubscribe_on_disconnect,
         no_reply=no_reply,
         max_workers=max_workers,
         _outer_config=config,
