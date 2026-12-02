@@ -11,6 +11,13 @@ retry_wait_time = 4
 timeout = 30
 accept = ["200..=299", "429"]
 
+# GitHub's web frontend intermittently returns 503 to automated CI requests on
+# /blob/ pages. Remap file blob URLs to raw.githubusercontent.com so lychee
+# still verifies the files exist (404s still fail) without hitting /blob/ 503s.
+remap = [
+    '^https://github\.com/([^/]+)/([^/]+)/blob/(.+)$ https://raw.githubusercontent.com/$1/$2/$3',
+]
+
 exclude_path = [
     # generated from GitHub releases and from the source tree
     "docs/docs/en/release.md",
