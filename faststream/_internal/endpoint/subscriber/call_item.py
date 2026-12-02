@@ -1,5 +1,5 @@
 from collections import UserList
-from collections.abc import Iterable, Reversible
+from collections.abc import Iterable, Reversible, Sequence
 from functools import partial
 from inspect import unwrap
 from typing import (
@@ -10,7 +10,7 @@ from typing import (
     cast,
 )
 
-from faststream._internal.types import MsgType
+from faststream._internal.types import MsgType, StreamMsgType
 from faststream.exceptions import IgnoredException, SetupError
 from faststream.specification.asyncapi.utils import to_camelcase
 
@@ -21,27 +21,36 @@ if TYPE_CHECKING:
     from faststream._internal.di import FastDependsConfig
     from faststream._internal.endpoint.call_wrapper import HandlerCallWrapper
     from faststream._internal.types import (
-        AsyncCallable,
         AsyncFilter,
         CustomCallable,
+        Decoder,
+        Parser,
         SubscriberMiddleware,
     )
-    from faststream.message import StreamMessage
 
 
-class HandlerItem(Generic[MsgType]):
+class HandlerItem(Generic[MsgType, StreamMsgType]):
     """A class representing handler overloaded item."""
 
     __slots__ = (
+        "decoder",
         "dependant",
         "dependencies",
         "filter",
         "handler",
         "item_decoder",
         "item_parser",
+        "parser",
     )
 
     dependant: Any | None
+    # What the handler declared, kept as declared so that composing them again
+    # from an unchanged declaration produces an unchanged result.
+    item_parser: Optional["CustomCallable"]
+    item_decoder: Optional["CustomCallable"]
+    # What the last composition made of them.
+    parser: Optional["Parser[MsgType, StreamMsgType]"]
+    decoder: Optional["Decoder[StreamMsgType]"]
 
     def __init__(
         self,
@@ -50,12 +59,14 @@ class HandlerItem(Generic[MsgType]):
         filter: "AsyncFilter[Any]",
         item_parser: Optional["CustomCallable"],
         item_decoder: Optional["CustomCallable"],
-        dependencies: Iterable["Dependant"],
+        dependencies: Sequence["Dependant"],
     ) -> None:
         self.handler = handler
         self.filter = filter
         self.item_parser = item_parser
         self.item_decoder = item_decoder
+        self.parser = None
+        self.decoder = None
         self.dependencies = dependencies
         self.dependant = None
 
@@ -67,15 +78,14 @@ class HandlerItem(Generic[MsgType]):
     def _setup(
         self,
         *,
-        parser: "AsyncCallable",
-        decoder: "AsyncCallable",
+        parser: "Parser[MsgType, StreamMsgType]",
+        decoder: "Decoder[StreamMsgType]",
         config: "FastDependsConfig",
-        broker_dependencies: Iterable["Dependant"],
+        broker_dependencies: Sequence["Dependant"],
         _call_decorators: Reversible["Decorator"],
     ) -> None:
-        if self.dependant is None:
-            self.item_parser = parser
-            self.item_decoder = decoder
+        self.parser = parser
+        self.decoder = decoder
 
         self.dependant = self.handler.set_wrapped(
             dependencies=(*broker_dependencies, *self.dependencies),
@@ -85,36 +95,34 @@ class HandlerItem(Generic[MsgType]):
 
     @property
     def name(self) -> str:
-        """Returns the name of the original call."""
+        """The name of the original call."""
         if self.handler is None:
             return ""
 
-        caller = unwrap(self.handler._original_call)
+        caller = unwrap(self.handler._composed_call)
         return getattr(caller, "__name__", str(caller))
 
     @property
     def description(self) -> str | None:
-        """Returns the description of original call."""
+        """The description of original call."""
         if self.handler is None:
             return None
 
-        caller = unwrap(self.handler._original_call)
+        caller = unwrap(self.handler._composed_call)
         return getattr(caller, "__doc__", None)
 
     async def is_suitable(
         self,
         msg: MsgType,
         cache: dict[Any, Any],
-    ) -> Optional["StreamMessage[MsgType]"]:
+    ) -> StreamMsgType | None:
         """Check is message suite for current filter."""
-        if not (parser := cast("AsyncCallable | None", self.item_parser)) or not (
-            decoder := cast("AsyncCallable | None", self.item_decoder)
-        ):
+        if not (parser := self.parser) or not (decoder := self.decoder):
             error_msg = "You should setup `HandlerItem` at first."
             raise SetupError(error_msg)
 
         message = cache[parser] = cast(
-            "StreamMessage[MsgType]",
+            "StreamMsgType",
             cache.get(parser) or await parser(msg),
         )
 
@@ -129,7 +137,7 @@ class HandlerItem(Generic[MsgType]):
     async def call(
         self,
         /,
-        message: "StreamMessage[MsgType]",
+        message: StreamMsgType,
         _extra_middlewares: Iterable["SubscriberMiddleware[Any]"],
     ) -> Any:
         """Execute wrapped handler with consume middlewares."""
@@ -154,13 +162,16 @@ class HandlerItem(Generic[MsgType]):
             return result
 
 
-class CallsCollection(UserList[HandlerItem[MsgType]]):
-    def add_call(self, call: "HandlerItem[MsgType]") -> None:
+class CallsCollection(
+    UserList[HandlerItem[MsgType, StreamMsgType]],
+    Generic[MsgType, StreamMsgType],
+):
+    def add_call(self, call: "HandlerItem[MsgType, StreamMsgType]") -> None:
         self.data.append(call)
 
     @property
     def name(self) -> str | None:
-        """Returns the name of the handler call."""
+        """The name of the handler call."""
         if not self.data:
             return None
 

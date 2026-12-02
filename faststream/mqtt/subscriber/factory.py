@@ -3,17 +3,15 @@ from typing import TYPE_CHECKING, Any
 from zmqtt import QoS
 
 from faststream._internal.endpoint.subscriber.call_item import CallsCollection
-from faststream.mqtt.path import compile_mqtt_path
+from faststream.mqtt.path import build_mqtt_address
 
 from .config import MQTTSubscriberConfig, MQTTSubscriberSpecificationConfig
 from .specification import MQTTSubscriberSpecification
-from .usecase import MQTTConcurrentSubscriber, MQTTDefaultSubscriber
+from .usecase import MQTTSubscriber
 
 if TYPE_CHECKING:
     from faststream.middlewares import AckPolicy
     from faststream.mqtt.broker.config import MQTTBrokerConfig
-
-SubscriberType = MQTTDefaultSubscriber | MQTTConcurrentSubscriber
 
 
 def create_subscriber(
@@ -21,6 +19,7 @@ def create_subscriber(
     topic: str,
     qos: QoS,
     shared: str | None,
+    unsubscribe_on_disconnect: bool = False,
     # Subscriber args
     ack_policy: "AckPolicy",
     no_reply: bool,
@@ -30,21 +29,22 @@ def create_subscriber(
     title_: str | None = None,
     description_: str | None = None,
     include_in_schema: bool = True,
-) -> SubscriberType:
-    path_regex, mqtt_topic = compile_mqtt_path(topic)
+) -> MQTTSubscriber:
+    address = build_mqtt_address(topic)
 
     subscriber_config = MQTTSubscriberConfig(
-        topic=mqtt_topic,
+        address=address,
         qos=qos,
         shared=shared,
+        unsubscribe_on_disconnect=unsubscribe_on_disconnect,
         no_reply=no_reply,
+        max_workers=max_workers,
         _outer_config=config,
         _ack_policy=ack_policy,
-        path_regex=path_regex,
     )
 
     specification_config = MQTTSubscriberSpecificationConfig(
-        topic=topic,
+        address=address,
         qos=qos,
         shared=shared,
         title_=title_,
@@ -60,12 +60,4 @@ def create_subscriber(
         calls,
     )
 
-    if max_workers > 1:
-        return MQTTConcurrentSubscriber(
-            subscriber_config,
-            specification,
-            calls,
-            max_workers=max_workers,
-        )
-
-    return MQTTDefaultSubscriber(subscriber_config, specification, calls)
+    return MQTTSubscriber(subscriber_config, specification, calls)

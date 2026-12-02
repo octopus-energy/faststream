@@ -1,6 +1,6 @@
-from collections.abc import Generator, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
-from typing import TYPE_CHECKING, Any, Optional, Union, cast
+from typing import TYPE_CHECKING, Any, Optional, Union, cast, overload
 from unittest import mock
 from unittest.mock import AsyncMock
 
@@ -13,7 +13,12 @@ from typing_extensions import override
 
 from faststream._internal.endpoint.utils import ParserComposition
 from faststream._internal.parser import DefaultCodec
-from faststream._internal.testing.broker import TestBroker, change_producer
+from faststream._internal.testing.broker import (
+    EnterType,
+    TestBroker,
+    change_producer,
+)
+from faststream._internal.types import IdGenerator
 from faststream.exceptions import SubscriberNotFound
 from faststream.message import gen_cor_id
 from faststream.rabbit.broker.broker import RabbitBroker
@@ -39,8 +44,41 @@ if TYPE_CHECKING:
 __all__ = ("TestRabbitBroker",)
 
 
-class TestRabbitBroker(TestBroker[RabbitBroker]):
+class TestRabbitBroker(
+    TestBroker[RabbitBroker, EnterType],
+    broker=RabbitBroker,
+):
     """A class to test RabbitMQ brokers."""
+
+    @overload
+    def __init__(
+        self: "TestRabbitBroker[RabbitBroker]",
+        broker: RabbitBroker,
+        /,
+        *,
+        with_real: bool = False,
+        connect_only: bool | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: "TestRabbitBroker[tuple[RabbitBroker, ...]]",
+        *brokers: RabbitBroker,
+        with_real: bool = False,
+        connect_only: bool | None = None,
+    ) -> None: ...
+
+    def __init__(
+        self,
+        *brokers: RabbitBroker,
+        with_real: bool = False,
+        connect_only: bool | None = None,
+    ) -> None:
+        super().__init__(
+            *brokers,
+            with_real=with_real,
+            connect_only=connect_only,
+        )
 
     @contextmanager
     def _patch_broker(self, broker: "RabbitBroker") -> Generator[None, None, None]:
@@ -60,7 +98,7 @@ class TestRabbitBroker(TestBroker[RabbitBroker]):
             yield
 
     @contextmanager
-    def _patch_producer(self, broker: RabbitBroker) -> Iterator[None]:
+    def _patch_producer(self, broker: RabbitBroker) -> Generator[None, None, None]:
         fake_producer = FakeProducer(broker, self.brokers)
 
         with ExitStack() as es:
@@ -142,6 +180,7 @@ async def build_message(
     app_id: str | None = None,
     serializer: Optional["SerializerProto"] = None,
     codec: Optional["CodecProto"] = None,
+    id_generator: IdGenerator = gen_cor_id,
 ) -> PatchedMessage:
     """Build a patched RabbitMQ message for testing."""
     que = RabbitQueue.validate(queue)
@@ -149,7 +188,7 @@ async def build_message(
 
     routing = routing_key or que.routing()
 
-    correlation_id = correlation_id or gen_cor_id()
+    correlation_id = correlation_id or id_generator()
     msg = await AioPikaParser.encode_message(
         message=message,
         persist=persist,
@@ -238,6 +277,7 @@ class FakeProducer(AioPikaFastProducer):
             reply_to=cmd.reply_to,
             serializer=self.broker.config.fd_config._serializer,
             codec=self.codec,
+            id_generator=self.broker.config.id_generator,
             **cmd.message_options,
         )
 
@@ -270,6 +310,7 @@ class FakeProducer(AioPikaFastProducer):
             headers=cmd.headers,
             serializer=self.broker.config.fd_config._serializer,
             codec=self.codec,
+            id_generator=self.broker.config.id_generator,
             **cmd.message_options,
         )
 
@@ -299,6 +340,7 @@ class FakeProducer(AioPikaFastProducer):
             correlation_id=result.correlation_id,
             serializer=self.broker.config.fd_config._serializer,
             codec=self.codec,
+            id_generator=self.broker.config.id_generator,
         )
 
 
@@ -311,12 +353,10 @@ def _is_handler_matches(
     headers = headers or {}
     exchange = RabbitExchange.validate(exchange)
 
-    if (handler.exchange.name if handler.exchange else "") != (
-        exchange.name if exchange else ""
-    ):
+    if handler.exchange.name != exchange.name:
         return False
 
-    if handler.exchange is None or handler.exchange.type == ExchangeType.DIRECT:
+    if handler.exchange.type == ExchangeType.DIRECT:
         return handler.routing() == routing_key
 
     if handler.exchange.type == ExchangeType.FANOUT:
@@ -351,38 +391,20 @@ def _is_handler_matches(
 
 def apply_pattern(pattern: str, current: str) -> bool:
     """Apply a pattern to a routing key."""
-    pattern_queue = iter(pattern.split("."))
-    current_queue = iter(current.split("."))
+    words = current.split(".") if current else []
+    pattern_words = pattern.split(".") if pattern else []
 
-    pattern_symb = next(pattern_queue, None)
-    while pattern_symb:
-        if (next_symb := next(current_queue, None)) is None:
-            return False
-
-        if pattern_symb == "#":
-            next_pattern = next(pattern_queue, None)
-
-            if next_pattern is None:
-                return True
-
-            if (next_symb := next(current_queue, None)) is None:
-                return False
-
-            while next_pattern == "*":
-                next_pattern = next(pattern_queue, None)
-                if (next_symb := next(current_queue, None)) is None:
-                    return False
-
-            while next_symb != next_pattern:
-                if (next_symb := next(current_queue, None)) is None:
-                    return False
-
-            pattern_symb = next(pattern_queue, None)
-
-        elif pattern_symb in {"*", next_symb}:
-            pattern_symb = next(pattern_queue, None)
+    # matched[i] - the pattern words seen so far match the first i routing key words
+    matched = [True] + [False] * len(words)
+    for pattern_word in pattern_words:
+        if pattern_word == "#":
+            # `#` takes zero or more words, so it keeps every prefix matched before it
+            for i in range(1, len(matched)):
+                matched[i] = matched[i] or matched[i - 1]
 
         else:
-            return False
+            for i in range(len(words), 0, -1):
+                matched[i] = matched[i - 1] and pattern_word in {"*", words[i - 1]}
+            matched[0] = False
 
-    return next(current_queue, None) is None
+    return matched[-1]

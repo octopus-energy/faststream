@@ -2,7 +2,7 @@ import inspect
 import logging
 import traceback
 from abc import abstractmethod
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, Optional, Protocol
 
@@ -19,8 +19,8 @@ from faststream._internal.logger import logger
 from faststream.exceptions import INSTALL_UVICORN, StartupValidationError
 
 from .factories import AsyncAPIRoute, make_try_it_out_handler
-from .handlers import HttpHandler
-from .response import AsgiResponse
+from .handlers import HttpHandler, get
+from .response import AsgiResponse, JSONResponse
 from .websocket import WebSocketClose
 
 if TYPE_CHECKING:
@@ -91,7 +91,7 @@ class AsgiFastStream(Application):
 
     def __init__(
         self,
-        *brokers: "BrokerUsecase[Any, Any]",
+        *brokers: "BrokerUsecase[Any, Any, Any]",
         asgi_routes: Sequence[tuple[str, "ASGIApp"]] = (),
         logger: Optional["LoggerProto"] = logger,
         provider: Provider | None = None,
@@ -129,7 +129,15 @@ class AsgiFastStream(Application):
             handler.set_logger(logger)
             self.routes.append((asyncapi_route.path, handler))
 
-            if asyncapi_route.try_it_out and self.brokers:
+            if asyncapi_route.asyncapi_json_path:
+
+                @get(include_in_schema=asyncapi_route.include_in_schema)
+                async def json_handler(scope: "Scope") -> AsgiResponse:  # ruff: ignore[unused-function-argument]
+                    return JSONResponse(self.schema.to_specification().to_jsonable())
+
+                self.routes.append((asyncapi_route.asyncapi_json_path, json_handler))
+
+            if asyncapi_route.try_it_out_path is not None and self.brokers:
                 try_it_out_route = make_try_it_out_handler(
                     self.brokers,
                     include_in_schema=asyncapi_route.include_in_schema,
@@ -138,7 +146,7 @@ class AsgiFastStream(Application):
                 try_it_out_route.set_logger(logger)
 
                 self.routes.append((
-                    asyncapi_route.try_it_out_url,
+                    asyncapi_route.try_it_out_path,
                     try_it_out_route,
                 ))
 
@@ -147,9 +155,9 @@ class AsgiFastStream(Application):
         self._log_level: int = logging.INFO
         self._run_extra_options: dict[str, SettingField] = {}
 
-    def _init_setupable_(  # noqa: PLW3201
+    def _init_setupable_(  # ruff: ignore[bad-dunder-method-name]
         self,
-        *brokers: "BrokerUsecase[Any, Any]",
+        *brokers: "BrokerUsecase[Any, Any, Any]",
         specification: Optional["SpecificationFactory"] = None,
         config: Optional["FastDependsConfig"] = None,
     ) -> None:
@@ -242,7 +250,7 @@ class AsgiFastStream(Application):
     async def start_lifespan_context(
         self,
         run_extra_options: dict[str, "SettingField"] | None = None,
-    ) -> AsyncIterator[None]:
+    ) -> AsyncGenerator[None, None]:
         run_extra_options = run_extra_options or self._run_extra_options
 
         async with self.lifespan_context(**run_extra_options):
@@ -314,7 +322,7 @@ class AsgiFastStream(Application):
         else:
             await send({"type": "lifespan.shutdown.complete"})
 
-    async def not_found(self, scope: "Scope", receive: "Receive", send: "Send") -> None:
+    async def not_found(self, scope: "Scope", receive: "Receive", send: "Send") -> None:  # ruff: ignore[no-self-use]
         not_found_msg = "Application doesn't support regular HTTP protocol."
 
         if scope["type"] == "websocket":

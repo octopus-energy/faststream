@@ -6,10 +6,13 @@ from typing import (
     Optional,
 )
 
+from typing_extensions import override
+
 from faststream._internal.endpoint.subscriber.usecase import SubscriberUsecase
 from faststream._internal.types import MsgType
+from faststream._internal.utils.path import Address
 from faststream.nats.publisher.fake import NatsFakePublisher
-from faststream.nats.schemas.js_stream import compile_nats_wildcard
+from faststream.nats.schemas.js_stream import NATS_ADDRESS_SYNTAX
 from faststream.nats.subscriber.adapters import (
     Unsubscriptable,
 )
@@ -28,6 +31,8 @@ if TYPE_CHECKING:
 
 class LogicSubscriber(SubscriberUsecase[MsgType]):
     """Basic class for all NATS Subscriber types (KeyValue, ObjectStorage, Core & JetStream)."""
+
+    __slots__ = ("_fetch_sub", "_subject", "config", "extra_options", "subscription")
 
     subscription: Unsubscriptable | None
     _fetch_sub: Unsubscriptable | None
@@ -50,19 +55,16 @@ class LogicSubscriber(SubscriberUsecase[MsgType]):
         self.subscription = None
 
     @property
-    def subject(self) -> str:
-        return f"{self._outer_config.prefix}{self._subject}"
+    def subject(self) -> "Address":
+        """The subject this Subscriber was declared with, and its Broker address."""
+        return Address(self._subject, NATS_ADDRESS_SYNTAX).add_prefix(
+            self._outer_config.prefix,
+        )
 
     @property
     def filter_subjects(self) -> list[str]:
         prefix = self._outer_config.prefix
         return [f"{prefix}{subject}" for subject in (self.config.filter_subjects or ())]
-
-    @property
-    def clear_subject(self) -> str:
-        """Compile `test.{name}` to `test.*` subject."""
-        _, path = compile_nats_wildcard(self.subject)
-        return path
 
     @property
     def connection(self) -> "Client":
@@ -81,10 +83,9 @@ class LogicSubscriber(SubscriberUsecase[MsgType]):
 
         self._post_start()
 
-    async def stop(self) -> None:
+    @override
+    async def _close_transport(self) -> None:
         """Clean up handler subscription, cancel consume task in graceful mode."""
-        await super().stop()
-
         if self.subscription is not None:
             await self.subscription.unsubscribe()
             self.subscription = None
@@ -116,11 +117,13 @@ class LogicSubscriber(SubscriberUsecase[MsgType]):
 
     @property
     def _resolved_subject_string(self) -> str:
-        return self.subject or ", ".join(self.filter_subjects or ())
+        return self.subject.template or ", ".join(self.filter_subjects or ())
 
 
 class DefaultSubscriber(LogicSubscriber[MsgType]):
     """Basic class for Core & JetStream Subscribers."""
+
+    __slots__ = ()
 
     def _make_response_publisher(
         self,
@@ -141,5 +144,5 @@ class DefaultSubscriber(LogicSubscriber[MsgType]):
         """Log context factory using in `self.consume` scope."""
         return self.build_log_context(
             message=message,
-            subject=self.subject,
+            subject=self.subject.template,
         )

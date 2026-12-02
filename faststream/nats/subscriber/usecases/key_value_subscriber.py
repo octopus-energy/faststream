@@ -6,7 +6,6 @@ import anyio
 from nats.errors import ConnectionClosedError, TimeoutError
 from typing_extensions import override
 
-from faststream._internal.endpoint.subscriber.mixins import TasksMixin
 from faststream._internal.endpoint.utils import process_msg
 from faststream.nats.parser import KvParser
 from faststream.nats.subscriber.adapters import UnsubscribeAdapter
@@ -26,9 +25,10 @@ if TYPE_CHECKING:
 
 
 class KeyValueWatchSubscriber(
-    TasksMixin,
     LogicSubscriber["KeyValue.Entry"],
 ):
+    __slots__ = ("kv_watch",)
+
     subscription: Optional["UnsubscribeAdapter[KeyValue.KeyWatcher]"]
     _fetch_sub: UnsubscribeAdapter["KeyValue.KeyWatcher"] | None
 
@@ -65,7 +65,7 @@ class KeyValueWatchSubscriber(
 
             fetch_sub = self._fetch_sub = UnsubscribeAdapter["KeyValue.KeyWatcher"](
                 await bucket.watch(
-                    keys=self.clear_subject,
+                    keys=self.subject.broker_address,
                     headers_only=self.kv_watch.headers_only,
                     include_history=self.kv_watch.include_history,
                     ignore_deletes=self.kv_watch.ignore_deletes,
@@ -78,12 +78,12 @@ class KeyValueWatchSubscriber(
         msg = None
         sleep_interval = timeout / 10
         with anyio.move_on_after(timeout):
-            while (  # noqa: ASYNC110
+            while (  # ruff: ignore[async-busy-wait]
                 msg := await fetch_sub.obj.updates(timeout)  # type: ignore[no-untyped-call]
             ) is None:
                 await anyio.sleep(sleep_interval)
 
-        context = self._outer_config.fd_config.context
+        context = self._outer_config.context
         async_parser, async_decoder = self._get_parser_and_decoder()
 
         return cast(
@@ -97,7 +97,7 @@ class KeyValueWatchSubscriber(
         )
 
     @override
-    async def __aiter__(self) -> AsyncIterator["NatsKvMessage"]:  # type: ignore[override]
+    async def __aiter__(self) -> AsyncIterator["NatsKvMessage"]:
         assert not self.calls, (
             "You can't use iterator if subscriber has registered handlers."
         )
@@ -110,7 +110,7 @@ class KeyValueWatchSubscriber(
 
             fetch_sub = self._fetch_sub = UnsubscribeAdapter["KeyValue.KeyWatcher"](
                 await bucket.watch(
-                    keys=self.clear_subject,
+                    keys=self.subject.broker_address,
                     headers_only=self.kv_watch.headers_only,
                     include_history=self.kv_watch.include_history,
                     ignore_deletes=self.kv_watch.ignore_deletes,
@@ -123,13 +123,13 @@ class KeyValueWatchSubscriber(
         timeout = 5
         sleep_interval = timeout / 10
 
-        context = self._outer_config.fd_config.context
+        context = self._outer_config.context
         async_parser, async_decoder = self._get_parser_and_decoder()
 
         while True:
             msg = None
             with anyio.move_on_after(timeout):
-                while (  # noqa: ASYNC110
+                while (  # ruff: ignore[async-busy-wait]
                     msg := await fetch_sub.obj.updates(timeout)  # type: ignore[no-untyped-call]
                 ) is None:
                     await anyio.sleep(sleep_interval)
@@ -161,7 +161,7 @@ class KeyValueWatchSubscriber(
 
         self.subscription = UnsubscribeAdapter["KeyValue.KeyWatcher"](
             await bucket.watch(
-                keys=self.clear_subject,
+                keys=self.subject.broker_address,
                 headers_only=self.kv_watch.headers_only,
                 include_history=self.kv_watch.include_history,
                 ignore_deletes=self.kv_watch.ignore_deletes,
@@ -169,7 +169,7 @@ class KeyValueWatchSubscriber(
             ),
         )
 
-        self.add_task(self.__consume_watch)
+        self.tasks_supervisor.add_task(self.__consume_watch)
 
     async def __consume_watch(self) -> None:
         assert self.subscription, "You should call `create_subscription` at first."
@@ -184,8 +184,9 @@ class KeyValueWatchSubscriber(
                 )
 
                 if message:
-                    await self.consume(message)
+                    await self.consume_dispatcher.dispatch(message)
 
+    @override
     def _make_response_publisher(
         self,
         message: "StreamMessage[KeyValue.Entry]",
@@ -208,6 +209,6 @@ class KeyValueWatchSubscriber(
         """
         return self.build_log_context(
             message=message,
-            subject=self.subject,
+            subject=self.subject.template,
             stream=self.kv_watch.name,
         )

@@ -1,7 +1,6 @@
-from collections.abc import Iterable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from contextlib import suppress
-from functools import lru_cache
-from typing import TYPE_CHECKING, Any, TypedDict, Union
+from typing import TYPE_CHECKING, Any, TypedDict, Union, cast
 
 from faststream.asgi.annotations import Request
 from faststream.asgi.handlers import PostHandler, post
@@ -46,17 +45,19 @@ class TryItOutForm(TypedDict):
 class TryItOutProcessor:
     """Dispatch try-it-out requests by the exact AsyncAPI channel when possible."""
 
-    def __init__(self, *brokers: "BrokerUsecase[Any, Any]") -> None:
-        registry = _get_broker_registry()
-        self._entries: list[tuple[BrokerUsecase[Any, Any], type[TestBroker[Any]]]] = []
+    def __init__(self, *brokers: "BrokerUsecase[Any, Any, Any]") -> None:
+        self._entries: list[
+            tuple[BrokerUsecase[Any, Any, Any], type[TestBroker[Any, Any]]]
+        ] = []
+        # `unittest.mock` comes with the test brokers: keep it out of `import faststream`
+        from faststream._internal.testing.broker import find_test_broker  # ruff: ignore[import-outside-top-level]
+
         for broker in brokers:
-            for br_cls, test_broker_cls in registry.items():
-                if isinstance(broker, br_cls):
-                    self._entries.append((broker, test_broker_cls))
-                    break
-            else:
+            test_broker_cls = find_test_broker(broker)
+            if test_broker_cls is None:
                 msg = f"TestBroker not available for {broker}. Please, inspect your dependencies."
                 raise ValueError(msg)
+            self._entries.append((broker, test_broker_cls))
 
         if not self._entries:
             msg = "TryItOutProcessor requires at least one broker."
@@ -110,7 +111,14 @@ class TryItOutProcessor:
                     if cls is test_broker_cls and b is not broker
                 ),
             )
-            async with test_broker_cls(*same_type_brokers):
+            # ``test_broker_cls`` is typed as the abstract ``TestBroker`` base, whose
+            # overloaded ``__init__`` would make mypy try to instantiate the abstract
+            # class. At runtime it is always a concrete subclass; the enter result is
+            # unused here, so call it through a plain factory type.
+            test_broker_factory = cast(
+                "Callable[..., TestBroker[Any, Any]]", test_broker_cls
+            )
+            async with test_broker_factory(*same_type_brokers):
                 data = await broker.request(payload, destination, timeout=30)
                 decoded = None
                 with suppress(Exception):
@@ -127,7 +135,7 @@ class TryItOutProcessor:
 
 
 def make_try_it_out_handler(
-    brokers: Iterable["BrokerUsecase[Any, Any]"],
+    brokers: Iterable["BrokerUsecase[Any, Any, Any]"],
     description: str | None = None,
     tags: Sequence[Union["Tag", "TagDict", dict[str, Any]]] | None = None,
     unique_id: str | None = None,
@@ -154,7 +162,7 @@ def make_try_it_out_handler(
     return try_it_out
 
 
-def _iter_broker_destinations(broker: "BrokerUsecase[Any, Any]") -> set[str]:
+def _iter_broker_destinations(broker: "BrokerUsecase[Any, Any, Any]") -> set[str]:
     """Destinations declared on the broker (``schema()`` key before ``:``)."""
     destinations: set[str] = set()
 
@@ -169,7 +177,7 @@ def _iter_broker_destinations(broker: "BrokerUsecase[Any, Any]") -> set[str]:
     return destinations
 
 
-def _iter_broker_channels(broker: "BrokerUsecase[Any, Any]") -> set[str]:
+def _iter_broker_channels(broker: "BrokerUsecase[Any, Any, Any]") -> set[str]:
     """Full AsyncAPI channel keys declared on the broker."""
     channels: set[str] = set()
 
@@ -182,49 +190,3 @@ def _iter_broker_channels(broker: "BrokerUsecase[Any, Any]") -> set[str]:
             channels.update(pub.schema())
 
     return channels
-
-
-@lru_cache(maxsize=1)
-def _get_broker_registry() -> dict[
-    type["BrokerUsecase[Any, Any]"],
-    type["TestBroker[Any]"],
-]:
-    registry: dict[type[BrokerUsecase[Any, Any]], type[TestBroker[Any]]] = {}
-
-    with suppress(ImportError):
-        from faststream.confluent import (
-            KafkaBroker as ConfluentKafkaBroker,
-            TestKafkaBroker as TestConfluentKafkaBroker,
-        )
-
-        registry[ConfluentKafkaBroker] = TestConfluentKafkaBroker
-
-    with suppress(ImportError):
-        from faststream.kafka import (
-            KafkaBroker as AioKafkaBroker,
-            TestKafkaBroker as TestAioKafkaBroker,
-        )
-
-        registry[AioKafkaBroker] = TestAioKafkaBroker
-
-    with suppress(ImportError):
-        from faststream.nats import NatsBroker, TestNatsBroker
-
-        registry[NatsBroker] = TestNatsBroker
-
-    with suppress(ImportError):
-        from faststream.rabbit import RabbitBroker, TestRabbitBroker
-
-        registry[RabbitBroker] = TestRabbitBroker
-
-    with suppress(ImportError):
-        from faststream.redis import RedisBroker, TestRedisBroker
-
-        registry[RedisBroker] = TestRedisBroker
-
-    with suppress(ImportError):
-        from faststream.mqtt import MQTTBroker, TestMQTTBroker
-
-        registry[MQTTBroker] = TestMQTTBroker
-
-    return registry

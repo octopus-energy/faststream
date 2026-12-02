@@ -2,11 +2,13 @@ import logging
 from collections.abc import Iterable, Sequence
 from typing import (
     TYPE_CHECKING,
+    Annotated,
     Any,
     Optional,
     Union,
     cast,
 )
+from urllib.parse import urlparse
 
 import anyio
 import nats
@@ -22,17 +24,21 @@ from nats.aio.client import (
     DEFAULT_PING_INTERVAL,
     DEFAULT_RECONNECT_TIME_WAIT,
     Client,
+    ReconnectToServerHandler,
 )
 from nats.aio.msg import Msg
 from nats.errors import Error
 from nats.js.errors import BadRequestError
-from typing_extensions import overload, override
+from typing_extensions import deprecated, overload, override
 
 from faststream.__about__ import SERVICE_NAME
+from faststream._internal._compat import json_loads
 from faststream._internal.broker import BrokerUsecase
 from faststream._internal.constants import EMPTY
 from faststream._internal.context.repository import ContextRepo
 from faststream._internal.di import FastDependsConfig
+from faststream._internal.types import IdGenerator
+from faststream.exceptions import SetupError
 from faststream.message import gen_cor_id
 from faststream.middlewares import AckPolicy
 from faststream.nats.configs import NatsBrokerConfig
@@ -40,10 +46,19 @@ from faststream.nats.publisher.producer import (
     NatsFastProducerImpl,
     NatsJSFastProducer,
 )
-from faststream.nats.response import NatsPublishCommand
-from faststream.nats.security import parse_security
+from faststream.nats.response import NatsPublishCommand, NatsPublishIncrementCommand
+from faststream.nats.security import (
+    NatsCredentials,
+    NatsJWT,
+    NatsNKey,
+    NatsSecurity,
+    NatsToken,
+    parse_security,
+    warn_deprecated_security_args,
+)
 from faststream.nats.subscriber.usecases.basic import LogicSubscriber
 from faststream.response.publish_type import PublishType
+from faststream.security import BaseSecurity
 from faststream.specification.schema import BrokerSpec
 
 from .logging import make_nats_logger_state
@@ -67,13 +82,13 @@ if TYPE_CHECKING:
     from typing_extensions import TypedDict
 
     from faststream._internal.basic_types import LoggerProto, SendableMessage
+    from faststream._internal.configs import UnderlyingDriverAnnotations
     from faststream._internal.parser import CodecProto
     from faststream._internal.types import BrokerMiddleware, CustomCallable
     from faststream.nats.configs.broker import JsInitOptions
     from faststream.nats.helpers import KVBucketDeclarer, OSBucketDeclarer
     from faststream.nats.message import NatsMessage
     from faststream.nats.schemas import PubAck, Schedule
-    from faststream.security import BaseSecurity
     from faststream.specification.schema.extra import Tag, TagDict
 
     class NatsInitKwargs(TypedDict, total=False):
@@ -138,13 +153,17 @@ if TYPE_CHECKING:
                 Max size of the pending buffer for publishing commands.
             flush_timeout:
                 Max duration to wait for a forced flush to occur
+            ws_connection_headers:
+                WebSockets connection headers.
+            reconnect_to_server_handler:
+                Reconnect to server handler.
         """
 
-        error_cb: "ErrorCallback" | None
-        disconnected_cb: "Callback" | None
+        error_cb: "ErrorCallback | None"
+        disconnected_cb: "Callback | None"
         closed_cb: Callback | None
-        discovered_server_cb: "Callback" | None
-        reconnected_cb: "Callback" | None
+        discovered_server_cb: "Callback | None"
+        reconnected_cb: "Callback | None"
         name: str | None
         pedantic: bool
         verbose: bool
@@ -158,21 +177,166 @@ if TYPE_CHECKING:
         flusher_queue_size: int
         no_echo: bool
         tls_hostname: str | None
+        tls_handshake_first: bool
         token: str | None
         drain_timeout: int
-        signature_cb: "SignatureCallback" | None
-        user_jwt_cb: "JWTCallback" | None
-        user_credentials: "Credentials" | None
+        signature_cb: "SignatureCallback | None"
+        user_jwt_cb: "JWTCallback | None"
+        user_credentials: "Credentials | None"
         nkeys_seed: str | None
         nkeys_seed_str: str | None
         inbox_prefix: str | bytes
         pending_size: int
         flush_timeout: float | None
+        ws_connection_headers: dict[str, list[str]] | None
+        reconnect_to_server_handler: ReconnectToServerHandler | None
+
+
+# Server-sent `-ERR` reasons that will never succeed on retry, so the
+# initial connection attempt should fail fast instead of being silently
+# retried like a transient error until `max_reconnect_attempts` is hit.
+UNRECOVERABLE_CONNECT_ERRORS = (
+    "authorization violation",
+    "authorization timeout",
+    "invalid client protocol",
+    "maximum payload violation",
+    "invalid subject",
+    "stale connection",
+    "maximum connections exceeded",
+    "parser error",
+    "secure connection - tls required",
+)
+
+
+def _validate_deprecated_security(
+    deprecated_arguments: Sequence[str],
+) -> None:
+    signature_callback_supplied = "signature_cb" in deprecated_arguments
+    jwt_callback_supplied = "user_jwt_cb" in deprecated_arguments
+    if signature_callback_supplied != jwt_callback_supplied:
+        msg = "`user_jwt_cb` and `signature_cb` must be provided together."
+        raise SetupError(msg)
+
+    authentication_mechanisms = [
+        name
+        for name in (
+            "token",
+            "user_credentials",
+            "nkeys_seed",
+            "nkeys_seed_str",
+        )
+        if name in deprecated_arguments
+    ]
+    if signature_callback_supplied:
+        authentication_mechanisms.append("JWT callbacks")
+
+    if len(authentication_mechanisms) > 1:
+        mechanisms = ", ".join(authentication_mechanisms)
+        msg = (
+            "Only one deprecated NATS authentication mechanism can be "
+            f"used at a time, but got: {mechanisms}."
+        )
+        raise SetupError(msg)
+
+
+def _adapt_deprecated_security(
+    security: BaseSecurity | None,
+    *,
+    tls_hostname: str | None,
+    token: str | None,
+    signature_cb: Optional["SignatureCallback"],
+    user_jwt_cb: Optional["JWTCallback"],
+    user_credentials: Optional["Credentials"],
+    nkeys_seed: str | None,
+    nkeys_seed_str: str | None,
+) -> BaseSecurity | None:
+    deprecated_arguments = tuple(
+        name
+        for name, value in (
+            ("tls_hostname", tls_hostname),
+            ("token", token),
+            ("user_credentials", user_credentials),
+            ("nkeys_seed", nkeys_seed),
+            ("nkeys_seed_str", nkeys_seed_str),
+            ("signature_cb", signature_cb),
+            ("user_jwt_cb", user_jwt_cb),
+        )
+        if value is not EMPTY and value is not None
+    )
+
+    if deprecated_arguments:
+        warn_deprecated_security_args(*deprecated_arguments)
+
+    _validate_deprecated_security(deprecated_arguments)
+
+    if security is not None:
+        use_ssl = security.use_ssl
+        ssl_context = security.ssl_context
+    else:
+        use_ssl = False
+        ssl_context = None
+
+    if isinstance(security, NatsSecurity):
+        resolved_tls_hostname = security.tls_hostname
+        tls_handshake_first = security.tls_handshake_first
+    else:
+        resolved_tls_hostname = None
+        tls_handshake_first = False
+    if tls_hostname is not EMPTY and tls_hostname is not None:
+        resolved_tls_hostname = tls_hostname
+
+    if token is not EMPTY and token is not None:
+        return NatsToken(
+            token,
+            ssl_context=ssl_context,
+            use_ssl=use_ssl,
+            tls_hostname=resolved_tls_hostname,
+            tls_handshake_first=tls_handshake_first,
+        )
+    if user_credentials is not EMPTY and user_credentials is not None:
+        return NatsCredentials(
+            user_credentials,
+            ssl_context=ssl_context,
+            use_ssl=use_ssl,
+            tls_hostname=resolved_tls_hostname,
+            tls_handshake_first=tls_handshake_first,
+        )
+    if nkeys_seed is not EMPTY and nkeys_seed is not None:
+        return NatsNKey.from_file(
+            nkeys_seed,
+            ssl_context=ssl_context,
+            use_ssl=use_ssl,
+            tls_hostname=resolved_tls_hostname,
+            tls_handshake_first=tls_handshake_first,
+        )
+    if nkeys_seed_str is not EMPTY and nkeys_seed_str is not None:
+        return NatsNKey.from_seed(
+            nkeys_seed_str,
+            ssl_context=ssl_context,
+            use_ssl=use_ssl,
+            tls_hostname=resolved_tls_hostname,
+            tls_handshake_first=tls_handshake_first,
+        )
+    if (
+        user_jwt_cb is not EMPTY
+        and user_jwt_cb is not None
+        and signature_cb is not EMPTY
+        and signature_cb is not None
+    ):
+        return NatsJWT(
+            user_jwt_cb,
+            signature_cb,
+            ssl_context=ssl_context,
+            use_ssl=use_ssl,
+            tls_hostname=resolved_tls_hostname,
+            tls_handshake_first=tls_handshake_first,
+        )
+    return security
 
 
 class NatsBroker(
     NatsRegistrator,
-    BrokerUsecase[Msg, Client],
+    BrokerUsecase[Msg, Client, NatsBrokerConfig],
 ):
     """A class to represent a NATS broker."""
 
@@ -199,24 +363,69 @@ class NatsBroker(
         dont_randomize: bool = False,
         flusher_queue_size: int = DEFAULT_MAX_FLUSHER_QUEUE_SIZE,
         no_echo: bool = False,
-        tls_hostname: str | None = None,
-        token: str | None = None,
+        tls_hostname: Annotated[
+            str | None,
+            deprecated(
+                "Use `security=NatsSecurity(...)` instead. "
+                "This argument will be removed in 1.0.0."
+            ),
+        ] = EMPTY,
+        token: Annotated[
+            str | None,
+            deprecated(
+                "Use `security=NatsToken(...)` instead. "
+                "This argument will be removed in 1.0.0."
+            ),
+        ] = EMPTY,
         drain_timeout: int = DEFAULT_DRAIN_TIMEOUT,
-        signature_cb: Optional["SignatureCallback"] = None,
-        user_jwt_cb: Optional["JWTCallback"] = None,
-        user_credentials: Optional["Credentials"] = None,
-        nkeys_seed: str | None = None,
-        nkeys_seed_str: str | None = None,
+        signature_cb: Annotated[
+            Optional["SignatureCallback"],
+            deprecated(
+                "Use `security=NatsJWT(...)` instead. "
+                "This argument will be removed in 1.0.0."
+            ),
+        ] = EMPTY,
+        user_jwt_cb: Annotated[
+            Optional["JWTCallback"],
+            deprecated(
+                "Use `security=NatsJWT(...)` instead. "
+                "This argument will be removed in 1.0.0."
+            ),
+        ] = EMPTY,
+        user_credentials: Annotated[
+            Optional["Credentials"],
+            deprecated(
+                "Use `security=NatsCredentials(...)` instead. "
+                "This argument will be removed in 1.0.0."
+            ),
+        ] = EMPTY,
+        nkeys_seed: Annotated[
+            str | None,
+            deprecated(
+                "Use `security=NatsNKey.from_file(...)` instead. "
+                "This argument will be removed in 1.0.0."
+            ),
+        ] = EMPTY,
+        nkeys_seed_str: Annotated[
+            str | None,
+            deprecated(
+                "Use `security=NatsNKey.from_seed(...)` instead. "
+                "This argument will be removed in 1.0.0."
+            ),
+        ] = EMPTY,
         inbox_prefix: str | bytes = DEFAULT_INBOX_PREFIX,
         pending_size: int = DEFAULT_PENDING_SIZE,
         flush_timeout: float | None = None,
+        ws_connection_headers: dict[str, list[str]] | None = None,
+        reconnect_to_server_handler: ReconnectToServerHandler | None = None,
         js_options: Union["JsInitOptions", dict[str, Any], None] = None,
-        graceful_timeout: float | None = None,
+        graceful_timeout: float | None = 15.0,
         ack_policy: AckPolicy = EMPTY,
+        id_generator: IdGenerator = gen_cor_id,
         decoder: Optional["CustomCallable"] = None,
         codec: Optional["CodecProto"] = None,
         parser: Optional["CustomCallable"] = None,
-        dependencies: Iterable["Dependant"] = (),
+        dependencies: Sequence["Dependant"] = (),
         middlewares: Sequence["BrokerMiddleware[Any, Any]"] = (),
         routers: Iterable[NatsRegistrator] = (),
         security: Optional["BaseSecurity"] = None,
@@ -231,6 +440,7 @@ class NatsBroker(
         serializer: Optional["SerializerProto"] = EMPTY,
         provider: Optional["Provider"] = None,
         context: Optional["ContextRepo"] = None,
+        underlying_driver_annotations: "UnderlyingDriverAnnotations | None" = None,
     ) -> None:
         """Initialize the NatsBroker object.
 
@@ -294,13 +504,20 @@ class NatsBroker(
             pending_size:
                 Max size of the pending buffer for publishing commands.
             flush_timeout:
-                Max duration to wait for a forced flush to occur
+                Max duration to wait for a forced flush to occur.
+            ws_connection_headers:
+                WebSockets connection headers.
+            reconnect_to_server_handler:
+                Reconnect to server handler.
             js_options:
                 JetStream initialization options.
             graceful_timeout:
                 Graceful shutdown timeout. Broker waits for all running subscribers completion before shut down.
             ack_policy:
                 Default acknowledgement policy for all subscribers. Individual subscribers can override.
+            id_generator:
+                Factory used to generate `correlation_id` when a publish/request call doesn't set one explicitly.
+                Defaults to `gen_cor_id` (uuid4-based).
             decoder:
                 Custom decoder object.
             codec:
@@ -337,10 +554,43 @@ class NatsBroker(
                 Provider for FastDepends.
             context:
                 Context for FastDepends.
+            underlying_driver_annotations: Extra driver type hints that
+                FastStream cannot inject, mapped to the annotation to use
+                instead. Merged over the broker's own rows. Wrap a value in
+                `UnderlyingDriverAnnotation` to name the import to suggest.
         """
-        secure_kwargs = parse_security(security)
-
         servers = [servers] if isinstance(servers, str) else list(servers)
+
+        security = _adapt_deprecated_security(
+            security,
+            tls_hostname=tls_hostname,
+            token=token,
+            signature_cb=signature_cb,
+            user_jwt_cb=user_jwt_cb,
+            user_credentials=user_credentials,
+            nkeys_seed=nkeys_seed,
+            nkeys_seed_str=nkeys_seed_str,
+        )
+
+        parsed_servers = [
+            urlparse(server if "://" in server else f"//{server}") for server in servers
+        ]
+
+        if (
+            security is not None
+            and type(security)
+            not in {
+                BaseSecurity,
+                NatsSecurity,
+            }
+            and any(parsed.username is not None for parsed in parsed_servers)
+        ):
+            msg = "URL credentials conflict with `security`."
+            raise SetupError(msg)
+
+        secure_kwargs = parse_security(security)
+        if tls_hostname is not EMPTY and tls_hostname is not None:
+            secure_kwargs["tls_hostname"] = tls_hostname
 
         if specification_url is not None:
             if isinstance(specification_url, str):
@@ -348,7 +598,10 @@ class NatsBroker(
             else:
                 specification_url = list(specification_url)
         else:
-            specification_url = servers
+            specification_url = [
+                server.replace(parsed.netloc, parsed.netloc.rpartition("@")[-1], 1)
+                for server, parsed in zip(servers, parsed_servers, strict=True)
+            ]
 
         js_producer = NatsJSFastProducer(
             parser=parser,
@@ -379,12 +632,8 @@ class NatsBroker(
             max_outstanding_pings=max_outstanding_pings,
             dont_randomize=dont_randomize,
             flusher_queue_size=flusher_queue_size,
+            ws_connection_headers=ws_connection_headers,
             # security
-            tls_hostname=tls_hostname,
-            token=token,
-            user_credentials=user_credentials,
-            nkeys_seed=nkeys_seed,
-            nkeys_seed_str=nkeys_seed_str,
             **secure_kwargs,
             # callbacks
             error_cb=self._log_connection_broken(error_cb),
@@ -392,8 +641,7 @@ class NatsBroker(
             disconnected_cb=disconnected_cb,
             closed_cb=closed_cb,
             discovered_server_cb=discovered_server_cb,
-            signature_cb=signature_cb,
-            user_jwt_cb=user_jwt_cb,
+            reconnect_to_server_handler=reconnect_to_server_handler,
             # Basic args
             routers=routers,
             config=NatsBrokerConfig(
@@ -419,9 +667,11 @@ class NatsBroker(
                 broker_dependencies=dependencies,
                 graceful_timeout=graceful_timeout,
                 ack_policy=ack_policy,
+                id_generator=id_generator,
                 extra_context={
                     "broker": self,
                 },
+                underlying_driver_annotations=underlying_driver_annotations or {},
             ),
             specification=BrokerSpec(
                 description=description,
@@ -468,7 +718,7 @@ class NatsBroker(
                     subjects=list(subjects),
                 )
 
-            except BadRequestError as e:  # noqa: PERF203
+            except BadRequestError as e:
                 self._setup_logger()
 
                 log_context = LogicSubscriber.build_log_context(
@@ -502,9 +752,8 @@ class NatsBroker(
                         exc_info=e,
                     )
 
-            finally:
-                # prevent from double declaration
-                stream.declare = False
+            # prevent from double declaration
+            stream.declare = False
 
         await super().start()
 
@@ -581,7 +830,7 @@ class NatsBroker(
         """
         cmd = NatsPublishCommand(
             message=message,
-            correlation_id=correlation_id or gen_cor_id(),
+            correlation_id=correlation_id or self.config.id_generator(),
             subject=subject,
             headers=headers,
             reply_to=reply_to,
@@ -597,6 +846,118 @@ class NatsBroker(
         else:
             result = await super()._basic_publish(cmd, producer=self.config.producer)
         return result
+
+    async def publish_batch(  # type: ignore[override]
+        self,
+        *messages: "SendableMessage",
+        subject: str,
+        headers: dict[str, str] | None = None,
+        correlation_id: str | None = None,
+        stream: str | None = None,
+        timeout: float | None = None,
+        batch_id: str | None = None,
+    ) -> "PubAck":
+        """Publish many messages to JetStream as one atomic batch.
+
+        The stream stores all the messages or none of them.
+        The stream must have `allow_atomic=True`. NATS server 2.12 or later is necessary.
+
+        Args:
+            *messages:
+                Message bodies to send.
+                Can be any encodable object (native python types or `pydantic.BaseModel`).
+            subject:
+                NATS subject to send messages.
+            headers:
+                Message headers to store metainformation.
+                The broker adds them to each message of the batch.
+            correlation_id:
+                Manual message **correlation_id** setter.
+                All messages of the batch have the same **correlation_id**.
+            stream:
+                This option validates that the target subject is in presented stream.
+            timeout:
+                Timeout to wait for the acknowledgement of the batch.
+            batch_id:
+                Manual batch identifier setter. The server accepts 64 characters or less.
+                The broker uses `id_generator` if you do not set it.
+
+        Returns:
+            `faststream.nats.PubAck` of the last message of the batch.
+        """
+        if not messages:
+            msg = "Atomic batch publish needs at least one message."
+            raise ValueError(msg)
+
+        cmd = NatsPublishCommand(
+            *messages,
+            correlation_id=correlation_id or self.config.id_generator(),
+            subject=subject,
+            headers=headers,
+            stream=stream,
+            timeout=timeout or 0.5,
+            batch_id=batch_id or self.config.id_generator(),
+            _publish_type=PublishType.PUBLISH,
+        )
+
+        result: PubAck = await super()._basic_publish_batch(
+            cmd,
+            producer=self.config.js_producer,
+        )
+        return result
+
+    async def increment_counter(
+        self,
+        subject: str,
+        value: int = 1,
+        *,
+        timeout: float | None = None,
+    ) -> int:
+        """Add a value to a distributed counter.
+
+        The stream of the subject must have `allow_msg_counter=True`.
+        NATS server 2.12 or later is necessary.
+
+        Args:
+            subject:
+                NATS subject of the counter.
+            value:
+                Value to add to the counter. Use a negative value to decrease it.
+            timeout:
+                Timeout to wait for the acknowledgement.
+
+        Returns:
+            The value of the counter after the increment.
+        """
+        cmd = NatsPublishIncrementCommand(
+            value,
+            subject=subject,
+            timeout=timeout or 0.5,
+        )
+
+        ack: PubAck = await super()._basic_publish(
+            cmd,
+            producer=self.config.js_producer,
+        )
+        return int(cast("str", ack.val))
+
+    async def get_counter(self, subject: str, *, stream: str) -> int:
+        """Get the value of a distributed counter.
+
+        Args:
+            subject:
+                NATS subject of the counter.
+            stream:
+                Name of the stream that stores the counter.
+
+        Returns:
+            The value of the counter.
+
+        Raises:
+            nats.js.errors.NotFoundError: The counter has no value.
+        """
+        msg = await self.config.connection_state.stream.get_last_msg(stream, subject)
+        return int(json_loads(msg.data)["val"])
 
     @override
     async def request(  # type: ignore[override]
@@ -635,7 +996,7 @@ class NatsBroker(
         """
         cmd = NatsPublishCommand(
             message=message,
-            correlation_id=correlation_id or gen_cor_id(),
+            correlation_id=correlation_id or self.config.id_generator(),
             subject=subject,
             headers=headers,
             timeout=timeout,
@@ -714,6 +1075,11 @@ class NatsBroker(
         async def wrapper(err: Exception) -> None:
             if error_cb is not None:
                 await error_cb(err)
+
+            if isinstance(err, Error):
+                reason = str(err).removeprefix("nats: ").strip("'").lower()
+                if reason in UNRECOVERABLE_CONNECT_ERRORS:
+                    raise err
 
             if isinstance(err, Error) and self.config.connection_state:
                 self.config.logger.log(

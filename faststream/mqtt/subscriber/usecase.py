@@ -1,32 +1,42 @@
+import asyncio
+import logging
 import warnings
-from abc import abstractmethod
 from collections.abc import AsyncIterator, Sequence
 from contextlib import suppress
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import anyio
 import zmqtt
 from typing_extensions import override
 
 from faststream._internal.endpoint.subscriber import SubscriberUsecase
-from faststream._internal.endpoint.subscriber.mixins import ConcurrentMixin, TasksMixin
 from faststream._internal.endpoint.utils import process_msg
 from faststream.middlewares import AckPolicy
-from faststream.mqtt.parser import MQTTBaseParser, MQTTParserV5, MQTTParserV311
+from faststream.mqtt.parser import MQTTBaseParser, MQTTVersion, parser_for
 from faststream.mqtt.publisher.fake import MQTTFakePublisher
 
 if TYPE_CHECKING:
     from faststream._internal.endpoint.publisher import PublisherProto
     from faststream._internal.endpoint.subscriber import SubscriberSpecification
     from faststream._internal.endpoint.subscriber.call_item import CallsCollection
+    from faststream._internal.utils.path import Address
     from faststream.message import StreamMessage
     from faststream.mqtt.broker.config import MQTTBrokerConfig
     from faststream.mqtt.message import MQTTMessage
     from faststream.mqtt.subscriber.config import MQTTSubscriberConfig
 
 
-class MQTTBaseSubscriber(TasksMixin, SubscriberUsecase[zmqtt.Message]):
+class MQTTSubscriber(SubscriberUsecase[zmqtt.Message]):
     """Base class for all MQTT subscribers."""
+
+    __slots__ = (
+        "_address",
+        "_qos",
+        "_shared",
+        "_subscription",
+        "_unsubscribe_on_disconnect",
+        "last_unsubscribe_result",
+    )
 
     _outer_config: "MQTTBrokerConfig"
 
@@ -36,17 +46,18 @@ class MQTTBaseSubscriber(TasksMixin, SubscriberUsecase[zmqtt.Message]):
         specification: "SubscriberSpecification[Any, Any]",
         calls: "CallsCollection[zmqtt.Message]",
     ) -> None:
-        self._path_regex = config.path_regex
+        self._address = config.address
         # version may not be available yet when subscriber is created on a router
         # before include_router is called; default to V5 and re-resolve in start().
         parser = self._make_parser(config._outer_config)
         config.parser = parser.parse_message
         config.decoder = parser.decode_message
         super().__init__(config, specification, calls)
-        self._topic = config.topic
         self._shared = config.shared
         self._qos = config.qos
+        self._unsubscribe_on_disconnect = config.unsubscribe_on_disconnect
         self._subscription: zmqtt.Subscription | None = None
+        self.last_unsubscribe_result: zmqtt.UnsubscribeResult | None = None
 
         if config.ack_policy is AckPolicy.NACK_ON_ERROR:
             warnings.warn(
@@ -60,14 +71,22 @@ class MQTTBaseSubscriber(TasksMixin, SubscriberUsecase[zmqtt.Message]):
     def _build_parser(self) -> MQTTBaseParser:
         return self._make_parser(self._outer_config)
 
-    def _make_parser(self, outer_config: Any) -> MQTTBaseParser:
-        version = getattr(outer_config, "version", "5.0")
-        cls: type[MQTTBaseParser] = MQTTParserV311 if version == "3.1.1" else MQTTParserV5
-        return cls(path_regex=self._path_regex)
+    def _make_parser(self, outer_config: "MQTTBrokerConfig") -> MQTTBaseParser:
+        version: MQTTVersion | Literal["unset"] = outer_config.version
+        if version == "unset":
+            # Declared on a Router, before a Broker composes its version in.
+            version = "5.0"
+        prefix = getattr(outer_config, "prefix", "")
+        return parser_for(version)(path_regex=self._address.add_prefix(prefix).regex)
+
+    @property
+    def address(self) -> "Address":
+        """The topic this Subscriber was declared with, and its Broker address."""
+        return self._address.add_prefix(self._outer_config.prefix)
 
     @property
     def topic(self) -> str:
-        full = f"{self._outer_config.prefix}{self._topic}"
+        full = self.address.broker_address
         return f"$share/{self._shared}/{full}" if self._shared else full
 
     def _make_response_publisher(
@@ -110,17 +129,50 @@ class MQTTBaseSubscriber(TasksMixin, SubscriberUsecase[zmqtt.Message]):
 
         if self.calls:
             await self._create_subscription()
-            self.add_task(self._consume_loop)
+            self.tasks_supervisor.add_task(self._consume_loop, restart_on_failure=False)
 
         self._post_start()
 
     @override
-    async def stop(self) -> None:
-        await super().stop()
-        if self._subscription is not None:
+    async def _stop_receiving(self) -> None:
+        sub = self._subscription
+        self._subscription = None
+        if sub is not None:
+            self.last_unsubscribe_result = None
             with suppress(Exception):
-                await self._subscription.stop()
-            self._subscription = None
+                self.last_unsubscribe_result = await sub.stop()
+
+    async def _stop_on_disconnect(self) -> None:
+        """Stop this subscriber as part of graceful broker shutdown.
+
+        Detaches the underlying zmqtt subscription without sending UNSUBSCRIBE
+        by default so persistent sessions keep their broker-side topic filters
+        and receive queued QoS 1/2 messages on reconnect. When
+        ``unsubscribe_on_disconnect`` is enabled, falls back to ``stop()`` which
+        sends UNSUBSCRIBE.
+        """
+        if self._unsubscribe_on_disconnect:
+            await self.stop()
+            return
+
+        if self._stop_task is None or self._stop_task.done():
+            self._stop_task = asyncio.create_task(self._detach_and_stop())
+        await asyncio.shield(self._stop_task)
+
+    async def _detach_and_stop(self) -> None:
+        sub = self._subscription
+        self._subscription = None
+        if sub is not None:
+            try:
+                await sub.detach()
+            except Exception as exc:
+                self._outer_config.logger.log(
+                    "Failed to detach MQTT subscription during shutdown",
+                    log_level=logging.WARNING,
+                    extra=self.get_log_context(None),
+                    exc_info=exc,
+                )
+        await self._stop()
 
     async def _create_subscription(self) -> None:
         auto_ack = self.ack_policy is AckPolicy.ACK_FIRST
@@ -136,7 +188,7 @@ class MQTTBaseSubscriber(TasksMixin, SubscriberUsecase[zmqtt.Message]):
         self,
         *,
         timeout: float = 5.0,
-    ) -> "StreamMessage[zmqtt.Message] | None":
+    ) -> "MQTTMessage | None":
         assert not self.calls, (
             "You can't use `get_one` method if subscriber has registered handlers."
         )
@@ -156,56 +208,44 @@ class MQTTBaseSubscriber(TasksMixin, SubscriberUsecase[zmqtt.Message]):
         with anyio.move_on_after(timeout):
             raw_msg = await self._subscription.get_message()
 
-        context = self._outer_config.fd_config.context
-        return await process_msg(
+        context = self._outer_config.context
+        msg: MQTTMessage | None = await process_msg(  # type: ignore[assignment]
             msg=raw_msg,
             middlewares=(m(raw_msg, context=context) for m in self._broker_middlewares),
             parser=async_parser,
             decoder=async_decoder,
         )
+        return msg
 
     @override
-    async def __aiter__(self) -> AsyncIterator["StreamMessage[zmqtt.Message]"]:  # type: ignore[override]
+    async def __aiter__(self) -> AsyncIterator["MQTTMessage"]:
         if self._subscription is None:
             await self._create_subscription()
 
         assert self._subscription is not None
-        context = self._outer_config.fd_config.context
+        context = self._outer_config.context
         async_parser, async_decoder = self._get_parser_and_decoder()
         async for raw_msg in self._subscription:
-            msg: MQTTMessage = await process_msg(  # type: ignore[assignment]
-                msg=raw_msg,
-                middlewares=(
-                    m(raw_msg, context=context) for m in self._broker_middlewares
+            yield cast(
+                "MQTTMessage",
+                await process_msg(
+                    msg=raw_msg,
+                    middlewares=(
+                        m(raw_msg, context=context) for m in self._broker_middlewares
+                    ),
+                    parser=async_parser,
+                    decoder=async_decoder,
                 ),
-                parser=async_parser,
-                decoder=async_decoder,
             )
-            yield msg
-
-    @abstractmethod
-    async def _consume_loop(self) -> None:
-        raise NotImplementedError
-
-
-class MQTTDefaultSubscriber(MQTTBaseSubscriber):
-    """Sequential MQTT subscriber — processes one message at a time."""
 
     async def _consume_loop(self) -> None:
-        assert self._subscription is not None
-        async for msg in self._subscription:
-            await self.consume(msg)
-
-
-class MQTTConcurrentSubscriber(ConcurrentMixin[zmqtt.Message], MQTTBaseSubscriber):
-    """Concurrent MQTT subscriber — processes up to max_workers messages in parallel."""
-
-    @override
-    async def start(self) -> None:
-        await super().start()
-        self.start_consume_task()
-
-    async def _consume_loop(self) -> None:
-        assert self._subscription is not None
-        async for msg in self._subscription:
-            await self._put_msg(msg)
+        subscription = self._subscription
+        assert subscription is not None
+        try:
+            async for msg in subscription:
+                await self.consume_dispatcher.dispatch(msg)
+        except zmqtt.MQTTDisconnectedError:
+            # Expected when the subscription was detached/stopped during shutdown;
+            # re-raise terminal connection-recovery failures so the supervisor logs them.
+            if self._subscription is not None:
+                raise

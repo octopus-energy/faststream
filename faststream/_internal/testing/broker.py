@@ -1,15 +1,25 @@
 import warnings
 from abc import abstractmethod
-from collections.abc import AsyncIterator, Generator, Iterator
+from collections.abc import AsyncGenerator, Generator
 from contextlib import (
     AsyncExitStack,
     asynccontextmanager,
     contextmanager,
 )
 from functools import partial
-from typing import TYPE_CHECKING, Any, Generic, Optional, Protocol, TypeVar
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Generic,
+    Optional,
+    Protocol,
+    TypeVar,
+    cast,
+)
 from unittest import mock
 from unittest.mock import MagicMock
+
+from typing_extensions import TypeVar as TypeVar313
 
 from faststream._internal.broker import BrokerUsecase
 from faststream._internal.logger.logger_proxy import RealLoggerObject
@@ -22,7 +32,11 @@ if TYPE_CHECKING:
     from faststream._internal.endpoint.subscriber import SubscriberUsecase
 
 
-Broker = TypeVar("Broker", bound=BrokerUsecase[Any, Any])
+Broker = TypeVar("Broker", bound=BrokerUsecase[Any, Any, Any])
+
+# ``__aenter__`` return type. Each concrete ``TestBroker`` subclass binds it to a
+# single broker or a ``tuple`` of brokers via its overloaded ``__init__``.
+EnterType = TypeVar313("EnterType", default=Any)
 
 
 class _ProducerContains(Protocol):
@@ -35,15 +49,26 @@ def change_producer(
     producer: Any,
 ) -> Generator[None, None, None]:
     old_producer, config.producer = config.producer, producer
-    yield
-    config.producer = old_producer
+    try:
+        yield
+    finally:
+        config.producer = old_producer
 
 
-class TestBroker(Generic[Broker]):
+class TestBroker(Generic[Broker, EnterType]):
     """A class to represent a test broker."""
 
     # This is set so pytest ignores this class
     __test__ = False
+
+    def __init_subclass__(
+        cls,
+        broker: type[BrokerUsecase[Any, Any, Any]] | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init_subclass__(**kwargs)
+        if broker is not None:
+            _TEST_BROKERS[broker] = cls
 
     def __init__(
         self,
@@ -73,14 +98,14 @@ class TestBroker(Generic[Broker]):
                 connect_only = False
 
         self.connect_only = connect_only
-        self._fake_subscribers: list[SubscriberUsecase[Any]] = []
+        self._fake_subscribers: list[SubscriberUsecase[Any, Any]] = []
 
-    async def __aenter__(self) -> Broker | list[Broker]:
+    async def __aenter__(self) -> EnterType:
         self._ctx = self._create_ctx()
         brokers = await self._ctx.__aenter__()
         if len(brokers) == 1:
-            return brokers[0]
-        return brokers
+            return cast("EnterType", brokers[0])
+        return cast("EnterType", brokers)
 
     async def __aexit__(
         self,
@@ -91,7 +116,7 @@ class TestBroker(Generic[Broker]):
         await self._ctx.__aexit__(exc_type, exc_val, exc_tb)
 
     @asynccontextmanager
-    async def _create_ctx(self) -> AsyncIterator[list[Broker]]:
+    async def _create_ctx(self) -> AsyncGenerator[list[Broker], None]:
         async with AsyncExitStack() as stack:
             saved_running = {}
             started_brokers = []
@@ -111,13 +136,14 @@ class TestBroker(Generic[Broker]):
                     await stack.enter_async_context(self._do_start(broker))
                 )
 
-            yield started_brokers
-
-            for sub, was_running in saved_running.items():
-                sub.running = was_running
+            try:
+                yield started_brokers
+            finally:
+                for sub, was_running in saved_running.items():
+                    sub.running = was_running
 
     @asynccontextmanager
-    async def _do_start(self, broker: Broker) -> AsyncIterator[Broker]:
+    async def _do_start(self, broker: Broker) -> AsyncGenerator[Broker, None]:
         try:
             if not self.connect_only:
                 await broker.start()
@@ -125,28 +151,17 @@ class TestBroker(Generic[Broker]):
             yield broker
 
         finally:
+            if self.with_real:
+                # The real `broker.start()` started the fakes, and `_fake_close` hides
+                # them from `broker.stop()` (see #3046): stop them here or they leak.
+                for sub in self._fake_subscribers:
+                    await sub.stop()
+
             self._fake_close(broker)
 
     @contextmanager
-    def _patch_producer(self, broker: Broker) -> Iterator[None]:
+    def _patch_producer(self, broker: Broker) -> Generator[None, None, None]:
         raise NotImplementedError
-
-    @contextmanager
-    def _patch_logger(self, broker: Broker) -> Iterator[None]:
-        broker._setup_logger()
-
-        logger_state = broker.config.logger
-
-        old_log_object, logger_state.logger = (
-            logger_state.logger,
-            RealLoggerObject(MagicMock()),
-        )
-
-        try:
-            yield
-
-        finally:
-            logger_state.logger = old_log_object
 
     @contextmanager
     def _patch_broker(self, broker: Broker) -> Generator[None, None, None]:
@@ -171,7 +186,7 @@ class TestBroker(Generic[Broker]):
                 new=None,
             ),
             self._patch_producer(broker),
-            self._patch_logger(broker),
+            _patch_logger(broker),
             mock.patch.object(
                 broker,
                 "ping",
@@ -197,18 +212,16 @@ class TestBroker(Generic[Broker]):
                     pass
 
             if is_real:
-                mock = MagicMock()
-                publisher.set_test(mock=mock, with_fake=False)
+                # A real subscriber keeps its own record; the publisher gets a copy
+                publisher.set_test(with_fake=False)
                 for h in sub.calls:
                     h.handler.set_test()
-                    assert h.handler.mock
-                    h.handler.mock.side_effect = mock
+                    h.handler._recorder.mirror_to(publisher._recorder)
 
             else:
                 handler = sub.calls[0].handler
                 handler.set_test()
-                assert handler.mock
-                publisher.set_test(mock=handler.mock, with_fake=True)
+                publisher.set_test(recorder=handler._recorder, with_fake=True)
 
         patch_broker_calls(broker)
 
@@ -223,8 +236,12 @@ class TestBroker(Generic[Broker]):
         exc_tb: Optional["TracebackType"] = None,
     ) -> None:
         for p in broker.publishers:
-            if getattr(p, "_fake_handler", None):
-                p.reset_test()
+            p.reset_test()
+
+        # Fakes are registered with `persistent=False`, so the broker holds them weakly
+        # and they outlive us until the next collection (see issue #2990).
+        for sub in self._fake_subscribers:
+            broker._subscribers.discard(sub)
 
         self._fake_subscribers.clear()
 
@@ -238,7 +255,7 @@ class TestBroker(Generic[Broker]):
         self,
         broker: Broker,
         publisher: Any,
-    ) -> tuple["SubscriberUsecase[Any]", bool]:
+    ) -> tuple["SubscriberUsecase[Any, Any]", bool]:
         raise NotImplementedError
 
     @abstractmethod
@@ -246,10 +263,44 @@ class TestBroker(Generic[Broker]):
         raise NotImplementedError
 
 
-def patch_broker_calls(broker: "BrokerUsecase[Any, Any]") -> None:
+def find_test_broker(
+    broker: BrokerUsecase[Any, Any, Any],
+) -> type[TestBroker[Any, Any]] | None:
+    """Return the TestBroker registered for the broker's class, if any."""
+    # the closest class wins: a broker subclass may register a TestBroker of its own
+    for broker_cls in type(broker).__mro__:
+        if test_broker_cls := _TEST_BROKERS.get(broker_cls):
+            return test_broker_cls
+    return None
+
+
+def patch_broker_calls(broker: "BrokerUsecase[Any, Any, Any]") -> None:
     """Patch broker calls."""
     for sub in broker.subscribers:
         sub._build_fastdepends_model()
 
         for h in sub.calls:
             h.handler.set_test()
+
+
+@contextmanager
+def _patch_logger(
+    broker: "BrokerUsecase[Any, Any, Any]",
+) -> Generator[None, None, None]:
+    broker._setup_logger()
+
+    logger_state = broker.config.logger
+
+    old_log_object, logger_state.logger = (
+        logger_state.logger,
+        RealLoggerObject(MagicMock()),
+    )
+
+    try:
+        yield
+
+    finally:
+        logger_state.logger = old_log_object
+
+
+_TEST_BROKERS: dict[type[BrokerUsecase[Any, Any, Any]], type[TestBroker[Any, Any]]] = {}

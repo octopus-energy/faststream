@@ -1,4 +1,4 @@
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, Optional, cast
 
 from typing_extensions import override
@@ -12,7 +12,7 @@ from faststream.mqtt.publisher.factory import create_publisher
 from faststream.mqtt.subscriber.factory import create_subscriber
 
 if TYPE_CHECKING:
-    import zmqtt  # noqa: F401
+    import zmqtt  # ruff: ignore[unused-import]
     from fast_depends.dependencies import Dependant
 
     from faststream._internal.parser import CodecProto
@@ -21,10 +21,7 @@ if TYPE_CHECKING:
         CustomCallable,
     )
     from faststream.mqtt.publisher.usecase import MQTTPublisher
-    from faststream.mqtt.subscriber.usecase import (
-        MQTTConcurrentSubscriber,
-        MQTTDefaultSubscriber,
-    )
+    from faststream.mqtt.subscriber.usecase import MQTTSubscriber
 
 
 class MQTTRegistrator(Registrator["zmqtt.Message", MQTTBrokerConfig]):
@@ -37,10 +34,11 @@ class MQTTRegistrator(Registrator["zmqtt.Message", MQTTBrokerConfig]):
         *,
         qos: QoS = QoS.AT_MOST_ONCE,
         shared: str | None = None,
+        unsubscribe_on_disconnect: bool = False,
         # broker arguments
         ack_policy: AckPolicy = EMPTY,
         no_reply: bool = False,
-        dependencies: Iterable["Dependant"] = (),
+        dependencies: Sequence["Dependant"] = (),
         parser: Optional["CustomCallable"] = None,
         decoder: Optional["CustomCallable"] = None,
         codec: Optional["CodecProto"] = None,
@@ -50,7 +48,7 @@ class MQTTRegistrator(Registrator["zmqtt.Message", MQTTBrokerConfig]):
         title: str | None = None,
         description: str | None = None,
         include_in_schema: bool = True,
-    ) -> "MQTTDefaultSubscriber | MQTTConcurrentSubscriber":
+    ) -> "MQTTSubscriber":
         """Subscribe a handler to an MQTT topic.
 
         Args:
@@ -59,6 +57,9 @@ class MQTTRegistrator(Registrator["zmqtt.Message", MQTTBrokerConfig]):
             qos: QoS level for the subscription (0, 1, or 2).
             shared: Optional shared subscription group name. When set,
                 subscribes as ``$share/<group>/<topic>``.
+            unsubscribe_on_disconnect: Whether to send ``UNSUBSCRIBE`` when the
+                broker stops. Defaults to ``False`` so persistent sessions retain
+                their broker-side subscriptions across disconnects.
             ack_policy: Acknowledgement policy for message processing.
             no_reply: Whether to disable FastStream RPC / reply-to responses.
             dependencies: Dependencies list to apply to the subscriber.
@@ -75,6 +76,7 @@ class MQTTRegistrator(Registrator["zmqtt.Message", MQTTBrokerConfig]):
             topic=topic,
             qos=qos,
             shared=shared,
+            unsubscribe_on_disconnect=unsubscribe_on_disconnect,
             ack_policy=ack_policy,
             no_reply=no_reply,
             config=cast("MQTTBrokerConfig", self.config),
@@ -141,7 +143,7 @@ class MQTTRegistrator(Registrator["zmqtt.Message", MQTTBrokerConfig]):
         router: "MQTTRegistrator",  # type: ignore[override]
         *,
         prefix: str = "",
-        dependencies: Iterable["Dependant"] = (),
+        dependencies: Sequence["Dependant"] = (),
         middlewares: Sequence["BrokerMiddleware[Any, Any]"] = (),
         include_in_schema: bool | None = None,
     ) -> None:

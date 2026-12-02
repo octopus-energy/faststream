@@ -1,8 +1,8 @@
 import re
-from collections.abc import Callable, Generator, Iterable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Optional, cast
+from typing import TYPE_CHECKING, Any, Optional, cast, overload
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -10,8 +10,14 @@ from aiokafka import ConsumerRecord
 from typing_extensions import override
 
 from faststream._internal.endpoint.utils import ParserComposition
+from faststream._internal.kafka import encode_headers
 from faststream._internal.parser import BatchCodecProto, DefaultCodec
-from faststream._internal.testing.broker import TestBroker, change_producer
+from faststream._internal.testing.broker import (
+    EnterType,
+    TestBroker,
+    change_producer,
+)
+from faststream._internal.types import IdGenerator
 from faststream.exceptions import SubscriberNotFound
 from faststream.kafka import TopicPartition
 from faststream.kafka.broker import KafkaBroker
@@ -34,11 +40,44 @@ if TYPE_CHECKING:
 __all__ = ("TestKafkaBroker",)
 
 
-class TestKafkaBroker(TestBroker[KafkaBroker]):
+class TestKafkaBroker(
+    TestBroker[KafkaBroker, EnterType],
+    broker=KafkaBroker,
+):
     """A class to test Kafka brokers."""
 
+    @overload
+    def __init__(
+        self: "TestKafkaBroker[KafkaBroker]",
+        broker: KafkaBroker,
+        /,
+        *,
+        with_real: bool = False,
+        connect_only: bool | None = None,
+    ) -> None: ...
+
+    @overload
+    def __init__(
+        self: "TestKafkaBroker[tuple[KafkaBroker, ...]]",
+        *brokers: KafkaBroker,
+        with_real: bool = False,
+        connect_only: bool | None = None,
+    ) -> None: ...
+
+    def __init__(
+        self,
+        *brokers: KafkaBroker,
+        with_real: bool = False,
+        connect_only: bool | None = None,
+    ) -> None:
+        super().__init__(
+            *brokers,
+            with_real=with_real,
+            connect_only=connect_only,
+        )
+
     @contextmanager
-    def _patch_producer(self, broker: KafkaBroker) -> Iterator[None]:
+    def _patch_producer(self, broker: KafkaBroker) -> Generator[None, None, None]:
         fake_producer = FakeProducer(broker, self.brokers)
 
         with ExitStack() as es:
@@ -53,8 +92,6 @@ class TestKafkaBroker(TestBroker[KafkaBroker]):
         *args: Any,
         **kwargs: Any,
     ) -> Callable[..., AsyncMock]:
-        broker.config.broker_config._admin_client = AsyncMock()
-
         builder = MagicMock(return_value=FakeConsumer())
         broker.config.broker_config.builder = builder
 
@@ -160,6 +197,7 @@ class FakeProducer(AioKafkaFastProducer):
             reply_to=cmd.reply_to,
             serializer=self.broker.config.fd_config._serializer,
             codec=self.codec,
+            id_generator=self.broker.config.id_generator,
         )
 
         for handler in _find_handler(
@@ -167,7 +205,9 @@ class FakeProducer(AioKafkaFastProducer):
             cmd.destination,
             cmd.partition,
         ):
-            msg_to_send = [incoming] if isinstance(handler, BatchSubscriber) else incoming
+            msg_to_send = (
+                (incoming,) if isinstance(handler, BatchSubscriber) else incoming
+            )
 
             await self._execute_handler(msg_to_send, cmd.destination, handler)
 
@@ -183,6 +223,7 @@ class FakeProducer(AioKafkaFastProducer):
             correlation_id=cmd.correlation_id,
             serializer=self.broker.config.fd_config._serializer,
             codec=self.codec,
+            id_generator=self.broker.config.id_generator,
         )
 
         for handler in _find_handler(
@@ -190,7 +231,9 @@ class FakeProducer(AioKafkaFastProducer):
             cmd.destination,
             cmd.partition,
         ):
-            msg_to_send = [incoming] if isinstance(handler, BatchSubscriber) else incoming
+            msg_to_send = (
+                (incoming,) if isinstance(handler, BatchSubscriber) else incoming
+            )
 
             with anyio.fail_after(cmd.timeout):
                 return await self._execute_handler(
@@ -232,12 +275,13 @@ class FakeProducer(AioKafkaFastProducer):
                     headers=cmd.headers,
                     correlation_id=cmd.correlation_id,
                     reply_to=cmd.reply_to,
+                    id_generator=self.broker.config.id_generator,
                 )
                 for message_position, (body, content_type) in enumerate(encoded)
             ]
 
             if isinstance(handler, BatchSubscriber):
-                await self._execute_handler(list(messages), cmd.destination, handler)
+                await self._execute_handler(tuple(messages), cmd.destination, handler)
 
             else:
                 for m in messages:
@@ -258,6 +302,7 @@ class FakeProducer(AioKafkaFastProducer):
             correlation_id=result.correlation_id,
             serializer=self.broker.config.fd_config._serializer,
             codec=self.codec,
+            id_generator=self.broker.config.id_generator,
         )
 
 
@@ -267,21 +312,27 @@ async def build_message(
     partition: int | None = None,
     timestamp_ms: int | None = None,
     key: bytes | None = None,
-    headers: dict[str, str] | None = None,
+    headers: Mapping[str, str | bytes | None] | None = None,
     correlation_id: str | None = None,
     *,
     reply_to: str = "",
     serializer: Optional["SerializerProto"],
     codec: Optional["CodecProto"] = None,
+    id_generator: IdGenerator = gen_cor_id,
 ) -> "ConsumerRecord":
     """Build a Kafka ConsumerRecord for a sendable message."""
-    msg, content_type = await (codec or DefaultCodec()).encode(message, serializer)
+    if message is None and key is not None:
+        # keyed None is a real tombstone, matching publish()'s own rule
+        # (aiokafka needs a key or value, a keyless None still goes b"")
+        msg, content_type = None, None
+    else:
+        msg, content_type = await (codec or DefaultCodec()).encode(message, serializer)
 
     k = key or b""
 
     headers = {
         "content-type": content_type or "",
-        "correlation_id": correlation_id or gen_cor_id(),
+        "correlation_id": correlation_id or id_generator(),
         **(headers or {}),
     }
 
@@ -294,10 +345,10 @@ async def build_message(
         partition=partition or 0,
         key=k,
         serialized_key_size=len(k),
-        serialized_value_size=len(msg),
-        checksum=sum(msg),
+        serialized_value_size=0 if msg is None else len(msg),
+        checksum=0 if msg is None else sum(msg),
         offset=0,
-        headers=[(i, j.encode()) for i, j in headers.items()],
+        headers=encode_headers(headers),
         timestamp_type=1,
         timestamp=timestamp_ms or int(datetime.now(timezone.utc).timestamp() * 1000),
     )
@@ -310,14 +361,15 @@ def _build_record(
     partition: int | None = None,
     timestamp_ms: int | None = None,
     key: bytes | None = None,
-    headers: dict[str, str] | None = None,
+    headers: Mapping[str, str | bytes | None] | None = None,
     correlation_id: str | None = None,
     reply_to: str = "",
+    id_generator: IdGenerator = gen_cor_id,
 ) -> "ConsumerRecord":
     k = key or b""
     h = {
         "content-type": content_type or "",
-        "correlation_id": correlation_id or gen_cor_id(),
+        "correlation_id": correlation_id or id_generator(),
         **(headers or {}),
     }
     if reply_to:
@@ -331,7 +383,7 @@ def _build_record(
         serialized_value_size=len(body),
         checksum=sum(body),
         offset=0,
-        headers=[(i, j.encode()) for i, j in h.items()],
+        headers=encode_headers(h),
         timestamp_type=1,
         timestamp=timestamp_ms or int(datetime.now(timezone.utc).timestamp() * 1000),
     )
@@ -365,11 +417,14 @@ def _is_handler_matches(
     topic: str,
     partition: int | None,
 ) -> bool:
-    return bool(
-        any(
-            p.topic == topic and (partition is None or p.partition == partition)
-            for p in handler.partitions
-        )
-        or topic in handler.topics
-        or (handler.pattern and re.match(handler.pattern, topic)),
-    )
+    if any(
+        p.topic == topic and (partition is None or p.partition == partition)
+        for p in handler.partitions
+    ):
+        return True
+
+    if any(t.name == topic for t in handler.topics):
+        return True
+
+    pattern = handler.pattern
+    return bool(pattern and re.match(pattern.broker_address, topic))
