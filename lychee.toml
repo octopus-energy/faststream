@@ -31,4 +31,6 @@ exclude = [
     '^https://t\.me/',
     # answers 503 from behind Cloudflare to requests that are not a browser
     '^https://(www\.)?pepy\.tech/',
+    # terminates automated HTTP/2 requests from CI runners with a protocol error
+    '^https://(www\.)?youtube\.com/@NATS_io',
 ]
